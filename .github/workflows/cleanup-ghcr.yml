@@ -1,0 +1,101 @@
+# 按需清理 GHCR 中历史遗留的临时镜像标签（默认仅匹配 e2e-*）。
+# 安全原则：
+# - 仅删除「tags 非空且全部标签均以指定前缀开头」的 package version；
+# - 绝不删除 latest、正式语义化版本标签以及 untagged 平台子层（避免破坏多架构正式镜像）。
+name: Cleanup GHCR Temp Tags
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_prefix:
+        description: "要清理的临时标签前缀（仅删除全部标签均以此开头的版本）"
+        required: true
+        default: "e2e-"
+        type: string
+      dry_run:
+        description: "仅演练输出清单，不执行删除"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  packages: write
+
+jobs:
+  cleanup:
+    name: 清理 GHCR 临时标签
+    runs-on: ubuntu-latest
+    steps:
+      - name: 扫描并清理临时镜像版本
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          PACKAGE_NAME: auto-deploy
+          TAG_PREFIX: ${{ inputs.tag_prefix }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          owner = os.environ["OWNER"]
+          pkg = os.environ["PACKAGE_NAME"]
+          prefix = os.environ["TAG_PREFIX"].strip()
+          dry_run = os.environ["DRY_RUN"].lower() == "true"
+
+          if not prefix or prefix in {"v", "0", "1", "latest"}:
+              print(f"::error::拒绝危险的标签前缀：{prefix!r}", file=sys.stderr)
+              sys.exit(1)
+
+          def gh_api(method: str, endpoint: str, paginate: bool = False):
+              cmd = ["gh", "api", "-X", method]
+              if paginate:
+                  cmd.append("--paginate")
+                  cmd.append("--slurp")
+              cmd.append(endpoint)
+              res = subprocess.run(cmd, capture_output=True, text=True)
+              if res.returncode != 0:
+                  raise RuntimeError(f"gh api {method} {endpoint} failed: {res.stderr.strip()}")
+              return json.loads(res.stdout) if res.stdout.strip() else None
+
+          base = f"/users/{owner}/packages/container/{pkg}/versions"
+          pages = gh_api("GET", f"{base}?per_page=100", paginate=True)
+          versions = [item for page in pages for item in page]
+
+          to_delete = []
+          kept_tagged = []
+          kept_untagged = 0
+
+          for v in versions:
+              tags = (v.get("metadata") or {}).get("container", {}).get("tags") or []
+              if not tags:
+                  kept_untagged += 1
+                  continue
+              if all(t.startswith(prefix) for t in tags):
+                  to_delete.append((v["id"], tags, v.get("created_at", "")))
+              else:
+                  kept_tagged.append((v["id"], tags))
+
+          print(f"扫描完成：共 {len(versions)} 个版本")
+          print(f"  - 保留正式/其他带标签版本：{len(kept_tagged)} 个")
+          for vid, tags in kept_tagged:
+              print(f"      KEEP  id={vid} tags={tags}")
+          print(f"  - 保留 untagged 子层：{kept_untagged} 个（保护多架构正式镜像）")
+          print(f"  - 命中待清理（前缀 {prefix!r}）：{len(to_delete)} 个")
+
+          if dry_run:
+              for vid, tags, created in to_delete:
+                  print(f"      DRY-RUN DELETE id={vid} tags={tags} created_at={created}")
+              print("当前为演练模式（dry_run=true），未执行实际删除。")
+              sys.exit(0)
+
+          deleted = 0
+          for vid, tags, created in to_delete:
+              print(f"      DELETING id={vid} tags={tags} created_at={created}")
+              gh_api("DELETE", f"{base}/{vid}")
+              deleted += 1
+
+          print(f"清理完成：已删除 {deleted} 个临时镜像版本。")
+          PY

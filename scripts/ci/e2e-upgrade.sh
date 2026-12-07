@@ -13,7 +13,8 @@
 #   6. 每一跳都断言 settings.update_repo 跨升级保留（数据保留探针）。
 #
 # 环境变量：
-#   CANDIDATE_IMAGE  候选镜像引用（如 ghcr.io/j9kkk/auto-deploy:e2e-<sha>）
+#   CANDIDATE_IMAGE  候选镜像引用（本地已构建的镜像 tag 如 autodeploy-candidate:e2e-<run_id>，
+#                    或远端镜像引用；本地已存在时直接使用，否则自动 docker pull）
 #   PREV_TAG         上一发布版本 tag（如 v0.3.4）
 #   E2E_PORT         面板端口（默认 18770）
 #
@@ -252,9 +253,13 @@ if ! docker push "localhost:5000/auto-deploy:${PREV_VER}" >/dev/null; then
   fail "推送上一版本镜像到本地 registry 失败（tag ${PREV_VER}）"
 fi
 
-log "拉取候选镜像：${CANDIDATE_IMAGE}"
-if ! docker pull "$CANDIDATE_IMAGE"; then
-  fail "拉取候选镜像失败：${CANDIDATE_IMAGE}"
+if docker image inspect "$CANDIDATE_IMAGE" >/dev/null 2>&1; then
+  log "使用本地已构建的候选镜像：${CANDIDATE_IMAGE}"
+else
+  log "拉取候选镜像：${CANDIDATE_IMAGE}"
+  if ! docker pull "$CANDIDATE_IMAGE"; then
+    fail "拉取候选镜像失败：${CANDIDATE_IMAGE}"
+  fi
 fi
 log "读取候选镜像版本号（from app import __version__）"
 B_VER="$(docker run --rm --entrypoint python "$CANDIDATE_IMAGE" \
