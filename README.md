@@ -134,7 +134,7 @@ docker compose up --build -d
 | 变量 | 说明 |
 |------|------|
 | `AUTODEPLOY_PORT` | 对外监听端口，默认 `8770` |
-| `AUTODEPLOY_VERSION` | 锁定部署版本（如 `v0.5.0`），同步锁定 compose 文件与镜像 tag；默认跟随 `latest` |
+| `AUTODEPLOY_VERSION` | 锁定部署版本（如 `v0.5.0`），同步锁定 compose 文件与镜像 tag（`0.5.0`）；默认跟随 `latest`（指向最新正式发布版本） |
 | `AUTODEPLOY_IMAGE` | 自定义镜像仓库地址（如 `<registry>/auto-deploy`），适用于 GHCR 访问受限环境 |
 | `AUTODEPLOY_COMPOSE_FILE` | 离线安装时指定本地 `docker-compose.yml` 路径（镜像需提前 `docker load` 导入） |
 | `AUTODEPLOY_MOUNT_DOCKER_SOCKET` | 设为 `0` 可关闭一键脚本自动挂载宿主机 Docker socket |

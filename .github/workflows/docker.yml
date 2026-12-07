@@ -1,30 +1,39 @@
-# AutoDeploy 镜像发布三段流水线：本地候选构建 → 真实升级 E2E → 正式发布。
-# 1) e2e：在同台 runner 本地构建 linux/amd64 候选镜像（load 到本地 daemon，不推 GHCR，
-#    彻底避免在 GHCR 产生 e2e-* 临时垃圾标签），再用上一发布版本真实安装，
-#    经面板 API 升级到候选版本再回退，逐跳断言版本切换与配置数据保留
+# AutoDeploy 镜像发布流水线（仅 Tag 触发）：
+# 版本校验 → 本地候选构建与真实升级 E2E → 正式多架构发布 → Webhook 通知 / GitHub Release。
+#
+# 触发与标签规范：
+# 1) 仅当推送新的语义化版本标签 vX.Y.Z（以及手动 workflow_dispatch）时触发；
+#    日常 push main 只跑 CI，不触发镜像打包，不改动线上 latest；
+# 2) 校验 Git tag 与 app/__init__.py 中的 __version__ 严格一致，避免错版发布；
+# 3) e2e：在同台 runner 本地构建 linux/amd64 候选镜像（load 到本地 daemon，不推 GHCR），
+#    用上一发布版本真实安装，经面板 API 升级到候选版本再回退
 #    （scripts/ci/e2e-upgrade.sh）；
-# 2) publish：E2E 全部通过后构建并推送多架构正式镜像（amd64 + arm64）到 GHCR
-#    （push main → latest；push v* 标签 → 语义化版本 0.5.0 / 0.5）；
-# 3) release：v* 标签从 CHANGELOG.md 提取对应段落自动创建 GitHub Release。
-# 未通过 E2E 的提交绝不产生 latest / 语义化标签，杜绝旧实例升级到坏版本。
+# 4) publish：E2E 全部通过后构建并推送多架构正式镜像（amd64 + arm64）到 GHCR，
+#    镜像标签严格统一为「X.Y.Z」（不含 v 前缀，不生成 X.Y 短号），
+#    仅当本次 tag 为最新正式版本时同步更新「latest」；
+# 5) notify：仅在 publish 成功后触发（可选），若配置了 Repository Secret
+#    DEPLOY_WEBHOOK_URL 则发送一次 POST 通知，确保下游只在新镜像就绪后拉取部署；
+# 6) release：v* 标签从 CHANGELOG.md 提取对应段落自动创建 GitHub Release。
+#
+# 未通过 E2E 的标签绝不产生正式镜像与 latest，杜绝旧实例升级到坏版本。
 # 首次发布后需在 GitHub → Packages → auto-deploy 将包可见性改为 Public，
 # 否则未登录的 docker pull 会被拒绝。
 name: Docker
 
 on:
   push:
-    branches: [main]
-    tags: ['v*']
-    # 仅忽略 main 分支上的纯文档改动；GitHub Actions 对 tags 推送不应用 paths-ignore，
-    # 因此打 v* 发版标签时无论改了哪些文件都会正常触发。
-    paths-ignore:
-      - '**.md'
-      - 'LICENSE'
-      - '.gitignore'
+    tags:
+      - 'v*'
   workflow_dispatch:
+    inputs:
+      update_latest:
+        description: "手动构建时是否同步更新 latest 标签"
+        required: false
+        default: false
+        type: boolean
 
-# 同一分支/标签同时只允许一条流水线，且不取消进行中的 run：
-# 防止旧 run 晚完成，用旧内容覆盖新 latest。
+# 同一标签同时只允许一条流水线，且不取消进行中的 run：
+# 防止并发覆盖 latest。
 concurrency:
   group: docker-${{ github.ref }}
   cancel-in-progress: false
@@ -38,14 +47,82 @@ env:
 
 jobs:
   e2e:
-    name: 本地构建与真实升级 E2E（上一版本 → 面板升级 → 回退）
+    name: 版本校验、本地构建与真实升级 E2E
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag_name: ${{ steps.version.outputs.tag_name }}
+      update_latest: ${{ steps.version.outputs.update_latest }}
     permissions:
       contents: read
       packages: read
     steps:
       - uses: actions/checkout@v4
+
+      # 校验版本规范与一致性，并计算本次发布是否应当更新 latest。
+      - name: 校验版本号并解析目标镜像标签
+        id: version
+        env:
+          INPUT_UPDATE_LATEST: ${{ inputs.update_latest }}
+        run: |
+          set -euo pipefail
+          APP_VER="$(python3 -c 'import ast, pathlib
+          tree = ast.parse(pathlib.Path("app/__init__.py").read_text(encoding="utf-8"))
+          for node in tree.body:
+              if isinstance(node, ast.Assign):
+                  for t in node.targets:
+                      if isinstance(t, ast.Name) and t.id == "__version__":
+                          print(ast.literal_eval(node.value))
+                          raise SystemExit(0)
+          raise SystemExit(1)')"
+
+          if ! printf '%s' "${APP_VER}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::app/__init__.py 中的 __version__（${APP_VER}）不符合 X.Y.Z 语义化版本规范"
+            exit 1
+          fi
+
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+            if ! printf '%s' "${TAG_NAME}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "::error::标签名 ${TAG_NAME} 不符合 vX.Y.Z 规范（例如 v0.5.0），拒绝打包以避免产生非标准镜像标签"
+              exit 1
+            fi
+            TAG_VER="${TAG_NAME#v}"
+            if [ "${TAG_VER}" != "${APP_VER}" ]; then
+              echo "::error::Git 标签版本（${TAG_VER}）与 app/__init__.py 中 __version__（${APP_VER}）不一致"
+              exit 1
+            fi
+            HIGHEST_TAG="$(git ls-remote --tags origin 'v*' \
+              | awk '{print $2}' \
+              | sed -e 's|^refs/tags/||' -e 's/\^{}$//' \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+              | sort -uV -r \
+              | head -n 1)" || true
+            if [ -z "${HIGHEST_TAG}" ] || [ "${TAG_NAME}" = "${HIGHEST_TAG}" ]; then
+              UPDATE_LATEST="true"
+            else
+              UPDATE_LATEST="false"
+            fi
+            VER="${TAG_VER}"
+          else
+            VER="${APP_VER}"
+            TAG_NAME="v${APP_VER}"
+            if [ "${INPUT_UPDATE_LATEST}" = "true" ]; then
+              UPDATE_LATEST="true"
+            else
+              UPDATE_LATEST="false"
+            fi
+          fi
+
+          echo "TARGET_VERSION=${VER}"
+          echo "TARGET_TAG_NAME=${TAG_NAME}"
+          echo "UPDATE_LATEST=${UPDATE_LATEST}"
+          {
+            echo "version=${VER}"
+            echo "tag_name=${TAG_NAME}"
+            echo "update_latest=${UPDATE_LATEST}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: 安装 Buildx
         uses: docker/setup-buildx-action@v3
@@ -72,11 +149,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      # 解析上一发布版本 PREV：取「镜像确实已发布到 GHCR」的最大 v* 语义化 tag。
-      # 只按 tag 取会踩坑：push main 与 push tag 并发时，最新 tag（如刚推的
-      # v0.5.0）的镜像要等 E2E 通过后才发布，此刻还不存在；若 PREV 选中它，
-      # 拉取必然失败。因此从高到低逐个 tag 验证镜像存在（docker manifest
-      # inspect），选第一个可用的；全部不可用才报错。
+      # 解析上一发布版本 PREV：取「镜像确实已发布到 GHCR」的最大 vX.Y.Z tag。
       - name: 解析上一发布版本（PREV）
         id: prev
         run: |
@@ -84,10 +157,10 @@ jobs:
           TAGS="$(git ls-remote --tags origin 'v*' \
             | awk '{print $2}' \
             | sed -e 's|^refs/tags/||' -e 's/\^{}$//' \
-            | grep -E '^v[0-9]+(\.[0-9]+)*$' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
             | sort -uV -r)" || true
           if [ -z "${TAGS}" ]; then
-            echo "::error::远端不存在任何 v* 语义化 tag，无法确定上一发布版本 PREV（首次发版请先手动发布一个版本标签）"
+            echo "::error::远端不存在任何 vX.Y.Z 语义化 tag，无法确定上一发布版本 PREV"
             exit 1
           fi
           CURRENT="${GITHUB_REF_NAME}"
@@ -103,7 +176,7 @@ jobs:
             fi
           done <<< "${TAGS}"
           if [ -z "${PREV}" ]; then
-            echo "::error::没有任何 v* tag 的镜像已发布到 GHCR，无法确定上一发布版本 PREV"
+            echo "::error::没有任何 vX.Y.Z tag 的镜像已发布到 GHCR，无法确定上一发布版本 PREV"
             exit 1
           fi
           echo "PREV_TAG=${PREV}"
@@ -129,6 +202,8 @@ jobs:
     name: 发布正式镜像（amd64 + arm64）
     needs: [e2e]
     runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
 
@@ -145,17 +220,19 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: 生成镜像标签
+      # 标签严格统一：仅生成精确版本号 X.Y.Z；仅当为最新正式版时同步更新 latest。
+      # 不生成 X.Y 短号，避免多种格式并存。
+      - name: 生成规范化镜像标签
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY_IMAGE }}
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=${{ needs.e2e.outputs.version }}
+            type=raw,value=latest,enable=${{ needs.e2e.outputs.update_latest == 'true' }}
 
       - name: 构建并推送（amd64 + arm64）
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -165,6 +242,83 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  notify:
+    name: 镜像发布后触发 Webhook
+    needs: [e2e, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - name: 触发部署 Webhook（仅镜像推送成功后执行）
+        env:
+          DEPLOY_WEBHOOK_URL: ${{ secrets.DEPLOY_WEBHOOK_URL }}
+          IMAGE_REPO: ${{ env.REGISTRY_IMAGE }}
+          RELEASE_TAG: ${{ needs.e2e.outputs.tag_name }}
+          RELEASE_VERSION: ${{ needs.e2e.outputs.version }}
+          UPDATE_LATEST: ${{ needs.e2e.outputs.update_latest }}
+          IMAGE_DIGEST: ${{ needs.publish.outputs.digest }}
+          COMMIT_SHA: ${{ github.sha }}
+          REPO_NAME: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          url = (os.environ.get("DEPLOY_WEBHOOK_URL") or "").strip()
+          if not url:
+              print("未配置 Repository Secret「DEPLOY_WEBHOOK_URL」，跳过 Webhook 触发。")
+              sys.exit(0)
+
+          parsed = urllib.parse.urlsplit(url)
+          if parsed.scheme not in ("http", "https") or not parsed.netloc:
+              print("::error::DEPLOY_WEBHOOK_URL 格式无效（必须是 http:// 或 https:// 地址）", file=sys.stderr)
+              sys.exit(1)
+
+          payload = json.dumps({
+              "event": "docker.published",
+              "repository": os.environ["REPO_NAME"],
+              "tag": os.environ["RELEASE_TAG"],
+              "version": os.environ["RELEASE_VERSION"],
+              "image": f"{os.environ['IMAGE_REPO']}:{os.environ['RELEASE_VERSION']}",
+              "latest_updated": os.environ["UPDATE_LATEST"] == "true",
+              "digest": os.environ.get("IMAGE_DIGEST", ""),
+              "sha": os.environ["COMMIT_SHA"],
+          }, ensure_ascii=False).encode("utf-8")
+
+          target_host = f"{parsed.scheme}://{parsed.netloc}"
+          last_err = ""
+          for attempt in range(1, 4):
+              req = urllib.request.Request(
+                  url,
+                  data=payload,
+                  method="POST",
+                  headers={
+                      "Content-Type": "application/json",
+                      "User-Agent": "AutoDeploy-Release-Webhook/1.0",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      code = resp.getcode()
+                  if 200 <= code < 300:
+                      print(f"Webhook 触发成功：{target_host}（HTTP {code}，镜像 {os.environ['IMAGE_REPO']}:{os.environ['RELEASE_VERSION']}）")
+                      sys.exit(0)
+                  last_err = f"HTTP {code}"
+              except urllib.error.HTTPError as exc:
+                  last_err = f"HTTP {exc.code}"
+              except Exception as exc:
+                  last_err = type(exc).__name__
+              print(f"第 {attempt} 次调用 {target_host} 失败（{last_err}）", file=sys.stderr)
+              if attempt < 3:
+                  time.sleep(5)
+
+          print(f"::error::镜像已发布成功，但触发 Webhook 失败（目标 {target_host}，原因：{last_err}）", file=sys.stderr)
+          sys.exit(1)
+          PY
 
   release:
     name: 创建 GitHub Release
