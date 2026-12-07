@@ -85,7 +85,13 @@ def get_host(
     if row is None:
         raise HTTPException(status_code=404, detail="主机不存在")
     counts = service.store.hosts.usage_counts()
-    return {"host": _decorate(row, service, used_by=counts.get(host_id, 0))}
+    decorated = _decorate(row, service, used_by=counts.get(host_id, 0))
+    decorated["tasks"] = [
+        {"id": t["id"], "name": t.get("name", "")}
+        for t in service.store.tasks.list_all()
+        if t.get("host_id") == host_id
+    ]
+    return {"host": decorated}
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)

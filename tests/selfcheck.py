@@ -1338,22 +1338,26 @@ def run() -> int:
         check("首页正常返回 HTML", response.status_code == 200
               and "text/html" in response.headers.get("content-type", ""))
         html = response.text
-        check("首页资产占位符已全部替换", "__VERSION__" not in html)
-        versions = re.findall(r"/assets/[A-Za-z0-9._-]+\?v=([^\"']+)", html)
-        check("首页四个资产都带版本参数", len(versions) == 4, str(versions))
+        check("首页资产占位符已全部替换", "__VERSION__" not in html and "__FRONTEND_FP__" not in html)
+        versions = re.findall(r"/assets/[A-Za-z0-9._/-]+\?v=([^\"']+)", html)
+        check("首页模块化资产都带版本参数", len(versions) >= 12, str(versions))
         check("资产版本为内容指纹而非纯版本号",
               all(re.fullmatch(r"[0-9a-f]{12}", v) for v in versions), str(versions))
-        check("不同资产指纹各自独立且非空", len(set(versions)) >= 1 and all(versions), str(versions))
+        check("不同资产指纹各自独立且非空", len(set(versions)) >= 2 and all(versions), str(versions))
         # 指纹必须真的来自文件内容：与直接对文件求 sha256[:12] 一致。
         import hashlib as _hashlib
         from app import config as _asset_config
+        paired = dict(re.findall(r"/assets/([A-Za-z0-9._/-]+)\?v=([^\"']+)", html))
         expected = {}
-        for rel in ("style.css", "util.js", "views.js", "app.js"):
+        for rel in paired:
             blob = (_asset_config.WEB_DIR / "assets" / rel).read_bytes()
             expected[rel] = _hashlib.sha256(blob).hexdigest()[:12]
-        paired = dict(re.findall(r"/assets/([A-Za-z0-9._-]+)\?v=([^\"']+)", html))
         check("资产指纹与文件内容哈希一致",
-              paired == expected, f"{paired} != {expected}")
+              bool(paired) and paired == expected, f"{paired} != {expected}")
+        from app.main import _frontend_fingerprint as _ffp
+        meta_fp = re.search(r'<meta name="ad-frontend-fp" content="([0-9a-f]{12})"', html)
+        check("首页 meta 聚合前端指纹与服务端一致",
+              bool(meta_fp) and meta_fp.group(1) == _ffp(), str(meta_fp and meta_fp.group(1)))
 
         response = client.get("/api/tasks")
         check("未登录访问被拒绝", response.status_code == 401)
@@ -1783,9 +1787,9 @@ def run() -> int:
         response = client.get('/api/system/self-update/status')
         check('API 状态返回操作标识与日志', response.json()['active'] and response.json()['operation_id'] == 'api-check')
         # 前端指纹：页面据此判断自己是否已是新界面，决定是否提示刷新。
-        from app.main import _asset_fingerprint as _fp
-        check('API 状态返回前端指纹且与 views.js 一致',
-              response.json().get('frontend_fingerprint') == _fp('views.js'),
+        from app.main import _frontend_fingerprint as _fp
+        check('API 状态返回前端聚合指纹且与服务端一致',
+              response.json().get('frontend_fingerprint') == _fp(),
               str(response.json().get('frontend_fingerprint'))[:40])
         response = client.post(f'/api/tasks/{task_id}/run')
         check('API 更新期间拒绝新部署', response.status_code == 409)

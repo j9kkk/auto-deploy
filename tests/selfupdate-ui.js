@@ -3,8 +3,10 @@ const vm = require('node:vm');
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const source = fs.readFileSync(path.join(__dirname, '../web/assets/views.js'), 'utf8');
-const css = fs.readFileSync(path.join(__dirname, '../web/assets/style.css'), 'utf8');
+const source = fs.readFileSync(path.join(__dirname, '../web/assets/js/view-settings.js'), 'utf8');
+const css = ['tokens.css', 'base.css', 'components.css', 'views.css']
+  .map((name) => fs.readFileSync(path.join(__dirname, '../web/assets/css', name), 'utf8'))
+  .join('\n');
 const escapeHtml = value => String(value).replace(/[&<>"']/g, ch => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 })[ch]);

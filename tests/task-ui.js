@@ -3,8 +3,21 @@ const vm = require('node:vm');
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
-const source = fs.readFileSync(path.join(__dirname, '../web/assets/views.js'), 'utf8');
-const css = fs.readFileSync(path.join(__dirname, '../web/assets/style.css'), 'utf8');
+const coreSource = fs.readFileSync(path.join(__dirname, '../web/assets/js/core.js'), 'utf8');
+const viewFiles = [
+  'charts.js', 'view-dashboard.js', 'view-tasks.js', 'view-task-form.js',
+  'view-runs.js', 'view-hosts.js', 'view-credentials.js',
+  'view-monitor.js', 'view-backups.js', 'view-settings.js',
+];
+const source = viewFiles
+  .map((name) => fs.readFileSync(path.join(__dirname, '../web/assets/js', name), 'utf8'))
+  .join('\n');
+const cssFiles = ['tokens.css', 'base.css', 'components.css', 'views.css'];
+const css = cssFiles
+  .map((name) => fs.readFileSync(path.join(__dirname, '../web/assets/css', name), 'utf8'))
+  .join('\n');
+const indexHtml = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
+const routerSource = fs.readFileSync(path.join(__dirname, '../web/assets/js/router.js'), 'utf8');
 const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, ch => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 })[ch]);
@@ -209,14 +222,28 @@ async function scenario(runs = [run(30), run(20)], taskExtra = {}, options = {})
     /** 模拟 modal-root 被清空：仅未断开的观察者收到通知。 */
     fire() { if (!this.disconnected) this.callback([]); }
   }
-  vm.runInNewContext(source, { AD, window: { AD, addEventListener() {} }, document,
+  const vmSandbox = { AD, window: { AD, addEventListener() {} }, document,
     setTimeout: (fn, delay) => { timers.set(++timerId, { fn, delay }); return timerId; },
     clearTimeout: id => timers.delete(id),
     setInterval: (fn, delay) => { intervals.set(++intervalId, { fn, delay }); return intervalId; },
     clearInterval: id => intervals.delete(id),
     MutationObserver: TestMutationObserver,
     URLSearchParams,
-  }, { filename: 'web/assets/views.js' });
+    HTMLElement: Element,
+  };
+  // 先载入真实 core.js（共享常量、switchRow、colorizeLog、registerCleanup 等），再覆盖测试桩。
+  const testOverrides = {
+    state: AD.state, api: AD.api, escapeHtml: AD.escapeHtml, attr: AD.attr,
+    formatBytes: AD.formatBytes, formatCountdown: AD.formatCountdown,
+    toast: AD.toast, toastError: AD.toastError, toastSuccess: AD.toastSuccess,
+    setBusy: AD.setBusy, debounce: AD.debounce, render: AD.render,
+    pollRunStates: AD.pollRunStates, confirm: AD.confirm, prompt: AD.prompt,
+    Modal: AD.Modal,
+  };
+  vm.runInNewContext(coreSource, vmSandbox, { filename: 'web/assets/js/core.js' });
+  Object.assign(AD, testOverrides);
+  for (const key of ['statusLabel', 'formatTime', 'formatRelative', 'formatDuration', 'triggerLabel', 'shortCommit']) AD[key] = v => String(v ?? '');
+  vm.runInNewContext(source, vmSandbox, { filename: 'web/assets/js/views-bundle.js' });
   await AD.views.tasks(container);
   const q = selector => { const node = document.querySelector(selector); assert.ok(node, '找不到节点：' + selector); return node; };
   return { AD, task, document, container, q, timers, requests, errors, successes, confirms, prompts, renders, enqueue,
@@ -1139,9 +1166,120 @@ function styleChecks() {
   assert.ok(source.includes('将无法登录'), '删除确认必须说明主机将失去登录能力');
 }
 
+async function refactorChecks() {
+  // 1. P0 修复：在「基础」页切换部署方式，隐藏的「代码源」面板绝不可串入当前页。
+  const form = await scenario();
+  await form.AD.openTaskForm(null); await flush();
+  const methodSel = form.q('#f-deploy_method');
+  const sourceTab = form.q('[data-form-tab="source"]');
+  const sourcePanel = form.q('[data-form-panel="source"]');
+  const basicPanel = form.q('[data-form-panel="basic"]');
+  assert.equal(basicPanel.classList.contains('hidden'), false, '初始应在基础页');
+  assert.equal(sourcePanel.classList.contains('hidden'), true, '初始代码源面板应隐藏');
+  methodSel.value = 'docker_compose';
+  await methodSel.fire('change'); await flush();
+  assert.equal(basicPanel.classList.contains('hidden'), false, '切换部署方式后仍在基础页');
+  assert.equal(sourcePanel.classList.contains('hidden'), true, '切到 docker_compose 时代码源面板不得串入基础页');
+  methodSel.value = 'compose_inline';
+  await methodSel.fire('change'); await flush();
+  assert.equal(sourceTab.classList.contains('hidden'), true, '无仓库方式应隐藏代码源标签');
+  assert.equal(sourcePanel.classList.contains('hidden'), true, '无仓库方式应隐藏代码源面板');
+  methodSel.value = 'docker';
+  await methodSel.fire('change'); await flush();
+  assert.equal(sourceTab.classList.contains('hidden'), false, '切回需仓库方式后恢复代码源标签');
+  assert.equal(sourcePanel.classList.contains('hidden'), true, '仍在基础页时代码源面板必须保持隐藏');
+  form.finish();
+
+  // 2. P0 修复：compose_inline 任务行不得显示孤立的 @main；运行中删除按钮需带视觉禁用态。
+  const inlineTask = await scenario([], { deploy_method: 'compose_inline', repo_url: '', repo_branch: 'main' });
+  const repoText = inlineTask.q('[data-task-repo]').innerHTML;
+  assert.doesNotMatch(repoText, /@main/, '无仓库任务行不应渲染 @main');
+  assert.match(repoText, /不拉取仓库/, '无仓库任务行应明确提示不拉取仓库');
+  inlineTask.finish();
+
+  const busyTask = await scenario([run(31, { status: 'running', is_active: true })],
+    { active_run: run(31, { status: 'running', is_active: true }) });
+  const delBtn = busyTask.q('[data-task-delete]');
+  assert.equal(delBtn.classList.contains('is-disabled'), true, '运行中删除按钮应呈现禁用样式');
+  assert.equal(delBtn.getAttribute('aria-disabled'), 'true', '运行中删除按钮应设置 aria-disabled');
+  busyTask.finish();
+
+  // 3. P0 修复：真实 core.js 中 AD.confirm 支持 cancelText，AD.toast 返回可关闭句柄。
+  const coreDoc = new Element('document');
+  const coreToasts = new Element('div', { id: 'toasts' });
+  const coreModals = new Element('div', { id: 'modal-root' });
+  coreToasts.appendChild = (n) => coreToasts.append(n);
+  coreModals.appendChild = (n) => coreModals.append(n);
+  coreDoc.append(coreToasts); coreDoc.append(coreModals);
+  coreDoc.getElementById = id => id === 'toasts' ? coreToasts : id === 'modal-root' ? coreModals : null;
+  coreDoc.createElement = tag => new Element(tag);
+  const coreTimers = [];
+  const coreAD = {};
+  vm.runInNewContext(coreSource, {
+    AD: coreAD, window: { AD: coreAD }, document: coreDoc, HTMLElement: Element,
+    MutationObserver: class { observe() {} disconnect() {} },
+    setTimeout: (fn, ms) => { coreTimers.push({ fn, ms }); return coreTimers.length; },
+    clearTimeout: () => {},
+  }, { filename: 'web/assets/js/core.js' });
+
+  const toastHandle = coreAD.toast('正在测试…', 'info', 40000);
+  assert.ok(toastHandle && typeof toastHandle.dismiss === 'function', 'AD.toast 必须返回可关闭句柄');
+  assert.equal(coreToasts.children.length, 1);
+  toastHandle.dismiss();
+  // dismiss 的淡出定时执行后节点应移除
+  coreTimers[coreTimers.length - 1].fn();
+  assert.equal(coreToasts.children.length, 0, '调用 dismiss 后 toast 应从 DOM 移除');
+
+  const confirmPromise = coreAD.confirm({
+    title: '放弃修改？', message: '内容未保存', cancelText: '继续编辑', confirmText: '放弃修改', danger: true,
+  });
+  const cancelBtn = coreModals.querySelector('[data-cancel]');
+  assert.ok(cancelBtn, 'confirm 必须渲染取消按钮');
+  assert.equal(cancelBtn.innerHTML, '继续编辑', 'AD.confirm 必须尊重 cancelText 选项');
+  await cancelBtn.fire('click');
+  assert.equal(await confirmPromise, false);
+
+  // 4. 侧边栏壳层、信息架构、CSS 补齐与无畸变图表契约。
+  assert.ok(indexHtml.includes('id="sidebar"'), '首页缺少左侧导航侧边栏');
+  assert.ok(indexHtml.includes('id="sidebar-collapse"'), '首页缺少侧边栏折叠按钮');
+  assert.ok(indexHtml.includes('id="sidebar-mobile-btn"'), '首页缺少移动端侧边栏唤起按钮');
+  assert.ok(indexHtml.includes('id="theme-toggle"'), '首页缺少浅色/深色主题切换按钮');
+  assert.ok(indexHtml.includes('id="password-toggle"'), '登录页缺少密码显示切换按钮');
+  assert.ok(indexHtml.includes('name="ad-frontend-fp"'), '首页缺少聚合前端指纹 meta');
+  assert.equal((indexHtml.match(/class="nav-group"/g) || []).length, 3, '侧边栏应分为 3 组');
+  assert.ok(!indexHtml.includes('/assets/views.js'), '首页不应再引用旧单文件 views.js');
+  assert.ok(!indexHtml.includes('/assets/style.css'), '首页不应再引用旧单文件 style.css');
+
+  for (const selector of [
+    '.badge.info', '.badge.faint', '.badge.warning', '.modal.medium',
+    '.monitor-val.warning', '.monitor-val.danger', '.sticky-save-bar',
+    '.responsive-table', '.app-shell.sidebar-collapsed', '[data-theme="light"]',
+  ]) {
+    assert.ok(css.includes(selector), 'CSS 缺少规范样式：' + selector);
+  }
+  assert.equal(css.includes('var(--ok'), false, '不应引用未定义的 CSS 变量 --ok');
+  assert.match(css, /\.task-table th:nth-child\(8\)\s*\{\s*width:\s*152px;/, '操作列需固定像素宽容纳 4 个图标按钮避免中等屏裁切');
+  assert.doesNotMatch(source, /<svg[^>]*preserveAspectRatio="none"/, 'SVG 图表不应使用 preserveAspectRatio="none" 导致文字和圆点畸变');
+  assert.equal(source.includes('stat-number'), false, '备份页不应再使用未定义的 stat-number');
+  assert.equal(source.includes('style="color:var(--danger)" data-backup'), false);
+  assert.ok(source.includes('AD.registerCleanup'), '监控页与设置页应通过 registerCleanup 释放定时器');
+  assert.ok(source.includes('settings-sticky-bar'), '设置页应包含底部粘性保存条');
+  assert.ok(source.includes('data-btab="policy"'), '备份页应整合自动备份与云同步策略标签');
+  assert.ok(source.includes('data-repo-only'), 'compose_inline 应隐藏无意义的构建与回滚区块');
+  assert.ok(source.includes('id="host-cred-new"'), '主机表单应支持内联新建 SSH 凭据');
+  assert.ok(source.includes('id="host-form-test"'), '主机表单应支持保存前测试 SSH 登录');
+  assert.ok(source.includes('id="mon-pause-btn"'), '监控页应支持暂停/恢复自动刷新');
+  assert.ok(source.includes('id="audit-action-filter"'), '操作日志应支持按动作筛选与就地导出');
+  assert.ok(source.includes('id="bk-dropzone"'), '备份上传应提供拖拽区与文件大小提示');
+  assert.ok(source.includes("RESTORE"), '全库恢复应有二次口令强确认');
+  assert.ok(routerSource.includes("if (view === 'stats')"), '路由应兼容重定向旧 #/stats 地址');
+  assert.ok(routerSource.includes('AD.checkBeforeLeave'), '路由切换应支持未保存离开拦截');
+  assert.ok(routerSource.includes('MOON_SVG'), '主题切换图标应随浅色/深色切换');
+}
+
 (async () => {
   await selectionChecks(); await raceChecks(); await pollingChecks(); await runFinishChecks();
   await runDetailIsolationChecks(); await rollbackChecks(); await deleteChecks();
-  await formChecks(); await taskFormUxChecks(); styleChecks();
-  console.log('任务页 Node 回归通过：真实详情/表单 handler、日志选择与下载、异步会话隔离、增量轮询及清理、运行结束就地收敛（取消按钮消失且不重绘）、查看日志不触发整体刷新、回滚确认与错误、名称原样校验、删除两步确认与后果说明、分页表单（跨页校验、既有高级配置不留脏标记）、保存后弹窗保持打开（编辑原地留存、新建转编辑不重复创建）、表单 UX（方式切换保留输入、无关字段提交清空、clear_token 协议、凭据绑定保留、仅打包显隐、默认值兜底、配置摘要、创建警告）及 CSS 契约（有限 DOM 模拟，未进行真实浏览器验收）');
+  await formChecks(); await taskFormUxChecks(); styleChecks(); await refactorChecks();
+  console.log('任务页与重构前端 Node 回归全部通过（覆盖：真实详情/表单 handler、日志选择与下载、异步会话隔离、增量轮询及清理、运行结束就地收敛、回滚/删除两步确认、分页表单、无串页切换、可关闭 Toast、confirm cancelText、侧边栏壳层、响应式无畸变图表与 CSS 契约）');
 })().catch(error => { console.error(error); process.exitCode = 1; });

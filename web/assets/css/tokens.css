@@ -1,0 +1,100 @@
+/* AutoDeploy UI — Design Tokens (dark default + optional light theme).
+ * Self-hosted, no external assets (works offline). */
+
+:root {
+  --bg: #0f1117;
+  --bg-elevated: #171a23;
+  --bg-panel: #1c2029;
+  --bg-input: #12141b;
+  --bg-hover: rgba(255, 255, 255, 0.032);
+  --bg-btn-hover: #232833;
+  --bg-log: #0a0c11;
+  --text-log: #c8cfda;
+  --border: #2a2f3a;
+  --border-strong: #3a4150;
+  --text: #e6e9ef;
+  --text-dim: #a4adbc;
+  /* 提亮至 WCAG AA（在 --bg-elevated / --bg-panel 上对比度 >= 4.7:1） */
+  --text-faint: #848e9f;
+  --accent: #4c8dff;
+  --accent-hover: #6ba1ff;
+  --accent-soft: rgba(76, 141, 255, 0.14);
+  --success: #3ecf8e;
+  --success-soft: rgba(62, 207, 142, 0.14);
+  --danger: #ff5f6d;
+  --danger-soft: rgba(255, 95, 109, 0.14);
+  --warning: #f5b544;
+  --warning-soft: rgba(245, 181, 68, 0.14);
+  --info: #56b6ff;
+  --info-soft: rgba(86, 182, 255, 0.14);
+  --alert-error-text: #ffb3b9;
+  --alert-success-text: #9ceac4;
+  --alert-warning-text: #ffd98a;
+  --alert-info-text: #b3cfff;
+  --chart-grid: rgba(255, 255, 255, 0.07);
+  --chart-axis: rgba(255, 255, 255, 0.1);
+  --chart-tick: #848e9f;
+  --chart-crosshair: rgba(255, 255, 255, 0.35);
+  --tooltip-bg: rgba(18, 22, 32, 0.94);
+  --tooltip-border: rgba(255, 255, 255, 0.15);
+  --shadow-sm: 0 4px 12px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 8px 26px rgba(0, 0, 0, 0.42);
+  --shadow-lg: 0 22px 60px rgba(0, 0, 0, 0.6);
+  --sidebar-w: 216px;
+  --sidebar-collapsed-w: 60px;
+  --topbar-h: 50px;
+  --radius: 10px;
+  --radius-sm: 6px;
+  --radius-lg: 14px;
+  --z-topbar: 30;
+  --z-sticky: 40;
+  --z-sidebar: 45;
+  --z-modal: 60;
+  --z-drawer: 70;
+  --z-toast: 100;
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB",
+          "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
+  color-scheme: dark;
+}
+
+[data-theme="light"] {
+  --bg: #f4f6fa;
+  --bg-elevated: #ffffff;
+  --bg-panel: #eef2f7;
+  --bg-input: #ffffff;
+  --bg-hover: rgba(15, 23, 42, 0.035);
+  --bg-btn-hover: #e3e8f0;
+  --bg-log: #111622;
+  --text-log: #d4dbe7;
+  --border: #dce2ec;
+  --border-strong: #c2cbd9;
+  --text: #151b26;
+  --text-dim: #465063;
+  --text-faint: #5f6b80;
+  --accent: #2c6be0;
+  --accent-hover: #2157bf;
+  --accent-soft: rgba(44, 107, 224, 0.11);
+  --success: #169c65;
+  --success-soft: rgba(22, 156, 101, 0.12);
+  --danger: #d93848;
+  --danger-soft: rgba(217, 56, 72, 0.11);
+  --warning: #c27d0e;
+  --warning-soft: rgba(194, 125, 14, 0.13);
+  --info: #1577cc;
+  --info-soft: rgba(21, 119, 204, 0.11);
+  --alert-error-text: #9d1c2a;
+  --alert-success-text: #0f6e46;
+  --alert-warning-text: #865304;
+  --alert-info-text: #105596;
+  --chart-grid: rgba(15, 23, 42, 0.08);
+  --chart-axis: rgba(15, 23, 42, 0.14);
+  --chart-tick: #5f6b80;
+  --chart-crosshair: rgba(15, 23, 42, 0.35);
+  --tooltip-bg: rgba(255, 255, 255, 0.96);
+  --tooltip-border: rgba(15, 23, 42, 0.14);
+  --shadow-sm: 0 4px 12px rgba(15, 23, 42, 0.08);
+  --shadow-md: 0 8px 26px rgba(15, 23, 42, 0.12);
+  --shadow-lg: 0 22px 60px rgba(15, 23, 42, 0.2);
+  color-scheme: light;
+}

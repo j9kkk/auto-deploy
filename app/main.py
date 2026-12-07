@@ -176,11 +176,20 @@ _index_cache: tuple[tuple[object, ...], str] | None = None
 # 前端文件时，仅靠版本号无法让浏览器失效缓存（URL 不变）；按内容取指纹后每个
 # 文件独立命名，改哪个哪个 URL 就变。
 _asset_fingerprints: dict[str, tuple[int, int, str]] = {}
+_frontend_fp_cache: tuple[tuple[object, ...], str] | None = None
 
 
 def _asset_fingerprint(name: str) -> str:
-    """资产内容的短哈希（前 12 位）；按 (mtime_ns, size) 缓存，避免重复读文件。"""
-    path = config.WEB_DIR / "assets" / name
+    """资产内容的短哈希（前 12 位）；支持子目录路径，按 (mtime_ns, size) 缓存。"""
+    assets_root = (config.WEB_DIR / "assets").resolve()
+    rel = Path(name)
+    if rel.is_absolute() or ".." in rel.parts:
+        return app_version
+    path = (assets_root / rel).resolve()
+    try:
+        path.relative_to(assets_root)
+    except ValueError:
+        return app_version
     try:
         stat = path.stat()
     except OSError:
@@ -196,34 +205,62 @@ def _asset_fingerprint(name: str) -> str:
     return digest
 
 
-def _render_index(html: str) -> str:
-    """把 index.html 的 __VERSION__ 占位符替换为各资产的内容指纹。
-
-    占位符位于资产路径（``/assets/x.js?v=__VERSION__``）：逐个资产取内容哈希，
-    文件缺失时回退版本号，保证占位符永远有值。
-    """
-    def replace(match: re.Match[str]) -> str:
-        return match.group(1) + _asset_fingerprint(match.group(2))
-
-    return re.sub(r"(/assets/([A-Za-z0-9._-]+)\?v=)__VERSION__", replace, html)
-
-
 def _asset_state_key() -> tuple[object, ...]:
-    """assets 目录下所有文件的 (名字, mtime_ns, size)，作为渲染缓存的判据。"""
+    """assets 目录下所有文件的 (相对路径, mtime_ns, size)，作为渲染与聚合指纹缓存判据。"""
     assets = config.WEB_DIR / "assets"
     try:
-        entries = sorted(assets.iterdir(), key=lambda p: p.name)
+        entries = sorted(
+            (p for p in assets.rglob("*") if p.is_file()),
+            key=lambda p: p.relative_to(assets).as_posix(),
+        )
     except OSError:
         return ()
     state: list[object] = []
     for entry in entries:
         try:
-            if entry.is_file():
-                stat = entry.stat()
-                state.append((entry.name, stat.st_mtime_ns, stat.st_size))
+            stat = entry.stat()
+            state.append((entry.relative_to(assets).as_posix(), stat.st_mtime_ns, stat.st_size))
         except OSError:
             continue
     return tuple(state)
+
+
+def _frontend_fingerprint() -> str:
+    """所有前端 JS/CSS 资产的聚合内容指纹（前 12 位），供自更新判断页面是否陈旧。"""
+    global _frontend_fp_cache
+    key = _asset_state_key()
+    if _frontend_fp_cache is not None and _frontend_fp_cache[0] == key:
+        return _frontend_fp_cache[1]
+    assets = config.WEB_DIR / "assets"
+    hasher = hashlib.sha256()
+    count = 0
+    for rel_posix, _, _ in key:
+        if not isinstance(rel_posix, str) or not rel_posix.endswith((".js", ".css")):
+            continue
+        try:
+            blob = (assets / rel_posix).read_bytes()
+        except OSError:
+            continue
+        hasher.update(rel_posix.encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(blob)
+        count += 1
+    digest = hasher.hexdigest()[:12] if count else app_version
+    _frontend_fp_cache = (key, digest)
+    return digest
+
+
+def _render_index(html: str) -> str:
+    """把 index.html 的 __VERSION__ 与 __FRONTEND_FP__ 占位符替换为真实内容指纹。
+
+    占位符位于资产路径（``/assets/x.js?v=__VERSION__`` 或子目录路径）：
+    逐个资产取内容哈希，文件缺失时回退版本号，保证占位符永远有值。
+    """
+    def replace(match: re.Match[str]) -> str:
+        return match.group(1) + _asset_fingerprint(match.group(2))
+
+    rendered = re.sub(r"(/assets/([A-Za-z0-9._/-]+)\?v=)__VERSION__", replace, html)
+    return rendered.replace("__FRONTEND_FP__", _frontend_fingerprint())
 
 
 def _index_response() -> Response:

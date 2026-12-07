@@ -38,9 +38,11 @@ jobs:
       - name: 静态检查 (pyflakes)
         run: python -m pyflakes app/ tests/
 
-      - name: JavaScript 语法检查
+      - name: JavaScript 语法与前端回归检查
         run: |
-          for f in web/assets/*.js; do node --check "$f"; done
+          for f in web/assets/js/*.js tests/*.js; do node --check "$f"; done
+          node tests/task-ui.js
+          node tests/selfupdate-ui.js
 
       - name: Shell 语法检查
         run: |
@@ -86,7 +88,7 @@ jobs:
 
       - name: 检查静态资源可访问
         run: |
-          for path in / /assets/style.css /assets/app.js /assets/util.js /assets/views.js; do
+          for path in / /assets/css/tokens.css /assets/css/base.css /assets/css/components.css /assets/css/views.css /assets/js/core.js /assets/js/charts.js /assets/js/router.js; do
             code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8799$path")
             echo "$path -> $code"
             [ "$code" = "200" ] || exit 1

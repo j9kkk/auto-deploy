@@ -782,7 +782,9 @@ class RunRepository:
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
-        if status:
+        if status == "active":
+            clauses.append("status IN ('queued', 'running')")
+        elif status:
             clauses.append("status = ?")
             params.append(status)
         if task_id is not None:
@@ -804,7 +806,9 @@ class RunRepository:
     ) -> int:
         clauses: list[str] = []
         params: list[Any] = []
-        if status:
+        if status == "active":
+            clauses.append("status IN ('queued', 'running')")
+        elif status:
             clauses.append("status = ?")
             params.append(status)
         if task_id is not None:
