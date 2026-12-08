@@ -238,6 +238,8 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
+          # 关闭构建溯源证明，每个正式版本仅保留 amd64 + arm64 两个必需架构子包
+          provenance: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha

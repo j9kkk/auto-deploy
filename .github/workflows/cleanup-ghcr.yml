@@ -1,16 +1,30 @@
-# 按需清理 GHCR 中历史遗留的临时镜像标签（默认仅匹配 e2e-*）。
+# 按需清理 GHCR 中的临时镜像标签与无人引用的孤儿 untagged 版本。
 # 安全原则：
-# - 仅删除「tags 非空且全部标签均以指定前缀开头」的 package version；
-# - 绝不删除 latest、正式语义化版本标签以及 untagged 平台子层（避免破坏多架构正式镜像）。
+# 1) 临时标签清理：仅删除「tags 非空且全部标签均以指定前缀开头」的 package version；
+# 2) 孤儿 untagged 清理（按引用链 GC）：
+#    - 逐个拉取所有保留带标签版本的 OCI Index / Manifest List，递归收集所有被引用的子 digest；
+#    - 任一保留版本清单拉取失败则立即中止，绝不在白名单不完整时删除任何 untagged 版本；
+#    - 跳过近 min_age_hours 小时内创建的 untagged 版本，避免误伤正在推送中的镜像；
+#    - 清理结束后对全部保留版本及其子 manifest 执行 HEAD 校验，确保所有正式镜像完好。
 name: Cleanup GHCR Temp Tags
 
 on:
   workflow_dispatch:
     inputs:
       tag_prefix:
-        description: "要清理的临时标签前缀（仅删除全部标签均以此开头的版本）"
-        required: true
+        description: "要清理的临时标签前缀（留空则不清理带标签版本）"
+        required: false
         default: "e2e-"
+        type: string
+      clean_orphan_untagged:
+        description: "按引用链清理未被任何正式标签引用的孤儿 untagged 版本"
+        required: false
+        default: false
+        type: boolean
+      min_age_hours:
+        description: "孤儿 untagged 保护窗口（小时，避免误伤正在推送中的镜像）"
+        required: false
+        default: "1"
         type: string
       dry_run:
         description: "仅演练输出清单，不执行删除"
@@ -23,79 +37,206 @@ permissions:
 
 jobs:
   cleanup:
-    name: 清理 GHCR 临时标签
+    name: 清理 GHCR 临时标签与孤儿 untagged
     runs-on: ubuntu-latest
     steps:
-      - name: 扫描并清理临时镜像版本
+      - name: 扫描并清理 GHCR 冗余版本
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OWNER: ${{ github.repository_owner }}
           PACKAGE_NAME: auto-deploy
           TAG_PREFIX: ${{ inputs.tag_prefix }}
+          CLEAN_ORPHAN_UNTAGGED: ${{ inputs.clean_orphan_untagged }}
+          MIN_AGE_HOURS: ${{ inputs.min_age_hours }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           python3 - <<'PY'
+          import base64
+          import datetime
           import json
           import os
           import subprocess
           import sys
+          import urllib.error
+          import urllib.request
 
           owner = os.environ["OWNER"]
           pkg = os.environ["PACKAGE_NAME"]
-          prefix = os.environ["TAG_PREFIX"].strip()
-          dry_run = os.environ["DRY_RUN"].lower() == "true"
+          prefix = (os.environ.get("TAG_PREFIX") or "").strip()
+          clean_orphans = os.environ.get("CLEAN_ORPHAN_UNTAGGED", "false").lower() == "true"
+          dry_run = os.environ.get("DRY_RUN", "true").lower() == "true"
+          token = os.environ["GH_TOKEN"]
 
-          if not prefix or prefix in {"v", "0", "1", "latest"}:
+          try:
+              min_age_hours = max(0.0, float((os.environ.get("MIN_AGE_HOURS") or "1").strip()))
+          except ValueError:
+              print("::error::min_age_hours 必须是数字", file=sys.stderr)
+              sys.exit(1)
+
+          if prefix in {"v", "0", "1", "latest"}:
               print(f"::error::拒绝危险的标签前缀：{prefix!r}", file=sys.stderr)
               sys.exit(1)
+
+          if not prefix and not clean_orphans:
+              print("未指定 tag_prefix 且未开启 clean_orphan_untagged，无需操作。")
+              sys.exit(0)
 
           def gh_api(method: str, endpoint: str, paginate: bool = False):
               cmd = ["gh", "api", "-X", method]
               if paginate:
-                  cmd.append("--paginate")
-                  cmd.append("--slurp")
+                  cmd.extend(["--paginate", "--slurp"])
               cmd.append(endpoint)
               res = subprocess.run(cmd, capture_output=True, text=True)
               if res.returncode != 0:
                   raise RuntimeError(f"gh api {method} {endpoint} failed: {res.stderr.strip()}")
               return json.loads(res.stdout) if res.stdout.strip() else None
 
+          def get_ghcr_bearer_token() -> str:
+              auth = base64.b64encode(f"{owner}:{token}".encode("utf-8")).decode("ascii")
+              url = f"https://ghcr.io/token?service=ghcr.io&scope=repository:{owner.lower()}/{pkg}:pull"
+              req = urllib.request.Request(url, headers={"Authorization": f"Basic {auth}"})
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))["token"]
+
+          MANIFEST_ACCEPT = ", ".join([
+              "application/vnd.oci.image.index.v1+json",
+              "application/vnd.docker.distribution.manifest.list.v2+json",
+              "application/vnd.oci.image.manifest.v1+json",
+              "application/vnd.docker.distribution.manifest.v2+json",
+          ])
+
+          def fetch_manifest(bearer: str, ref: str) -> dict:
+              url = f"https://ghcr.io/v2/{owner.lower()}/{pkg}/manifests/{ref}"
+              req = urllib.request.Request(url, headers={
+                  "Authorization": f"Bearer {bearer}",
+                  "Accept": MANIFEST_ACCEPT,
+              })
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          def head_manifest(bearer: str, ref: str) -> int:
+              url = f"https://ghcr.io/v2/{owner.lower()}/{pkg}/manifests/{ref}"
+              req = urllib.request.Request(url, method="HEAD", headers={
+                  "Authorization": f"Bearer {bearer}",
+                  "Accept": MANIFEST_ACCEPT,
+              })
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return resp.getcode()
+
+          def collect_child_digests(bearer: str, ref: str, visited: set[str]) -> set[str]:
+              data = fetch_manifest(bearer, ref)
+              children: set[str] = set()
+              for item in data.get("manifests") or []:
+                  digest = (item.get("digest") or "").strip()
+                  if not digest:
+                      continue
+                  children.add(digest)
+                  mt = (item.get("mediaType") or "").lower()
+                  if ("index" in mt or "manifest.list" in mt) and digest not in visited:
+                      visited.add(digest)
+                      children |= collect_child_digests(bearer, digest, visited)
+              return children
+
           base = f"/users/{owner}/packages/container/{pkg}/versions"
           pages = gh_api("GET", f"{base}?per_page=100", paginate=True)
           versions = [item for page in pages for item in page]
 
-          to_delete = []
+          delete_tagged = []
           kept_tagged = []
-          kept_untagged = 0
+          untagged = []
 
           for v in versions:
               tags = (v.get("metadata") or {}).get("container", {}).get("tags") or []
               if not tags:
-                  kept_untagged += 1
-                  continue
-              if all(t.startswith(prefix) for t in tags):
-                  to_delete.append((v["id"], tags, v.get("created_at", "")))
+                  untagged.append(v)
+              elif prefix and all(t.startswith(prefix) for t in tags):
+                  delete_tagged.append((v["id"], v.get("name", ""), tags, v.get("created_at", "")))
               else:
-                  kept_tagged.append((v["id"], tags))
+                  kept_tagged.append((v["id"], v.get("name", ""), tags))
 
-          print(f"扫描完成：共 {len(versions)} 个版本")
-          print(f"  - 保留正式/其他带标签版本：{len(kept_tagged)} 个")
-          for vid, tags in kept_tagged:
-              print(f"      KEEP  id={vid} tags={tags}")
-          print(f"  - 保留 untagged 子层：{kept_untagged} 个（保护多架构正式镜像）")
-          print(f"  - 命中待清理（前缀 {prefix!r}）：{len(to_delete)} 个")
+          print(f"扫描完成：共 {len(versions)} 个版本（带标签保留 {len(kept_tagged)} 个，待删临时标签 {len(delete_tagged)} 个，untagged {len(untagged)} 个）")
+          for vid, digest, tags in kept_tagged:
+              print(f"  KEEP  id={vid} digest={digest[:19]} tags={tags}")
+
+          protected_digests: set[str] = set()
+          kept_children_map: dict[str, set[str]] = {}
+          delete_orphans = []
+          protected_untagged = []
+          recent_skipped_untagged = []
+
+          if clean_orphans:
+              bearer = get_ghcr_bearer_token()
+              now = datetime.datetime.now(datetime.timezone.utc)
+              visited: set[str] = set()
+              for vid, digest, tags in kept_tagged:
+                  if digest:
+                      protected_digests.add(digest)
+                  # 用第一个 tag 或 digest 查询 OCI Index，任何失败都直接报错中止，防止白名单残缺
+                  ref = tags[0] if tags else digest
+                  children = collect_child_digests(bearer, ref, visited)
+                  kept_children_map[ref] = children
+                  protected_digests |= children
+
+              for v in untagged:
+                  digest = (v.get("name") or "").strip()
+                  created_raw = v.get("created_at", "")
+                  if digest in protected_digests:
+                      protected_untagged.append((v["id"], digest, created_raw))
+                      continue
+                  if min_age_hours > 0 and created_raw:
+                      created_dt = datetime.datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
+                      age_h = (now - created_dt).total_seconds() / 3600.0
+                      if age_h < min_age_hours:
+                          recent_skipped_untagged.append((v["id"], digest, created_raw))
+                          continue
+                  delete_orphans.append((v["id"], digest, created_raw))
+
+              print(f"引用链 GC 分析（保护窗口 {min_age_hours:g}h）：")
+              print(f"  - 被正式版本引用而保护的 untagged：{len(protected_untagged)} 个")
+              print(f"  - 保护窗口内跳过的近期 untagged：{len(recent_skipped_untagged)} 个")
+              print(f"  - 确认无人引用的孤儿 untagged：{len(delete_orphans)} 个")
+          else:
+              print(f"未开启孤儿 untagged 清理，保留全部 {len(untagged)} 个 untagged 版本。")
 
           if dry_run:
-              for vid, tags, created in to_delete:
-                  print(f"      DRY-RUN DELETE id={vid} tags={tags} created_at={created}")
+              for vid, digest, tags, created in delete_tagged:
+                  print(f"  DRY-RUN DELETE TAGGED  id={vid} tags={tags} created_at={created}")
+              for vid, digest, created in delete_orphans[:30]:
+                  print(f"  DRY-RUN DELETE ORPHAN  id={vid} digest={digest[:19]} created_at={created}")
+              if len(delete_orphans) > 30:
+                  print(f"  ...（其余 {len(delete_orphans) - 30} 个孤儿省略展示）")
               print("当前为演练模式（dry_run=true），未执行实际删除。")
               sys.exit(0)
 
-          deleted = 0
-          for vid, tags, created in to_delete:
-              print(f"      DELETING id={vid} tags={tags} created_at={created}")
+          deleted_tagged_cnt = 0
+          for vid, digest, tags, created in delete_tagged:
+              print(f"  DELETING TAGGED  id={vid} tags={tags} created_at={created}")
               gh_api("DELETE", f"{base}/{vid}")
-              deleted += 1
+              deleted_tagged_cnt += 1
 
-          print(f"清理完成：已删除 {deleted} 个临时镜像版本。")
+          deleted_orphan_cnt = 0
+          for vid, digest, created in delete_orphans:
+              gh_api("DELETE", f"{base}/{vid}")
+              deleted_orphan_cnt += 1
+              if deleted_orphan_cnt % 25 == 0 or deleted_orphan_cnt == len(delete_orphans):
+                  print(f"  已清理孤儿 untagged：{deleted_orphan_cnt}/{len(delete_orphans)}")
+
+          print(f"清理完成：删除临时标签 {deleted_tagged_cnt} 个，删除孤儿 untagged {deleted_orphan_cnt} 个。")
+
+          if clean_orphans:
+              print("开始抽检校验所有保留正式版本及子 manifest 完整性…")
+              bearer = get_ghcr_bearer_token()
+              checked_refs = 0
+              for vid, digest, tags in kept_tagged:
+                  ref = tags[0]
+                  code = head_manifest(bearer, ref)
+                  if code != 200:
+                      raise RuntimeError(f"正式版本 {ref} 校验失败：HTTP {code}")
+                  checked_refs += 1
+                  for child in sorted(kept_children_map.get(ref, set())):
+                      c_code = head_manifest(bearer, child)
+                      if c_code != 200:
+                          raise RuntimeError(f"正式版本 {ref} 的子层 {child} 校验失败：HTTP {c_code}")
+                      checked_refs += 1
+              print(f"完整性校验全部通过：共验证 {len(kept_tagged)} 个正式版本（含子层总计 {checked_refs} 个 manifest 均为 HTTP 200）。")
           PY
