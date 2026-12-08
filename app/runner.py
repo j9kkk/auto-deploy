@@ -143,13 +143,18 @@ def resolve_git_depth(task: Mapping[str, Any]) -> int:
 
 
 def should_skip_if_no_changes(task: Mapping[str, Any], trigger: str) -> bool:
-    """按触发来源读取「代码无变化时跳过部署」开关。
+    """按触发来源决定「代码无变化时是否跳过部署」。
 
-    Webhook 触发走独立的 ``webhook_skip_if_no_changes``；定时与手动运行走
-    ``skip_if_no_changes``，两边的开关互不影响。
+    - 手动运行（manual）始终强制执行，不受无变化跳过限制，避免用户主动点运行却被静默跳过；
+    - 定时触发（schedule）遵循主开关 ``skip_if_no_changes``；
+    - Webhook 触发（webhook）遵循 ``webhook_skip_if_no_changes``（支持在主开关开启时单独配置 Webhook 强跑例外）。
     """
-    key = "webhook_skip_if_no_changes" if trigger == "webhook" else "skip_if_no_changes"
-    return bool(task.get(key, True))
+    trig = (trigger or "manual").strip().lower()
+    if trig == "manual":
+        return False
+    if trig == "webhook":
+        return bool(task.get("webhook_skip_if_no_changes", True))
+    return bool(task.get("skip_if_no_changes", True))
 
 
 class DeployRunner:

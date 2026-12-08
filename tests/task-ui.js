@@ -840,17 +840,19 @@ async function taskFormUxChecks() {
   assert.match(summaryText, /Webhook：已启用/);
   summarised.finish();
 
-  // ---- 分页表单 ------------------------------------------------------
-  // 1) 默认停在「基础」，其余面板全部隐藏（但仍在 DOM 中）。
+  // ---- 分页表单（4 个高内聚 Tab + 底部实时摘要） ----------------------
+  // 1) 默认停在「基础配置」，其余面板全部隐藏（但仍在 DOM 中）。
   const tabbed = await scenario();
   await tabbed.AD.openTaskForm(1); await flush();
   assert.equal(tabbed.q('[data-form-panel="basic"]').classList.contains('hidden'), false);
-  for (const key of ['source', 'build', 'schedule', 'webhook', 'advanced', 'summary']) {
+  for (const key of ['source', 'build', 'trigger']) {
     assert.equal(tabbed.q(`[data-form-panel="${key}"]`).classList.contains('hidden'), true,
       `初始应隐藏面板 ${key}`);
   }
   assert.equal(tabbed.q('[data-form-tab="basic"]').classList.contains('active'), true);
   assert.equal(tabbed.q('[data-form-tab="basic"]').getAttribute('aria-selected'), 'true');
+  assert.equal(tabbed.document.querySelector('[data-form-tab="advanced"]'), null, '已精简合并原「高级」标签页');
+  assert.equal(tabbed.document.querySelector('[data-form-tab="summary"]'), null, '已将「摘要」收敛为底部折叠条');
 
   // 2) 点击菜单切页：只切换可见性，字段节点不能被销毁。
   const nameNode = tabbed.q('#f-name');
@@ -870,7 +872,7 @@ async function taskFormUxChecks() {
   assert.equal(submitted.body.repo_subdir, 'frontend/', '隐藏页字段必须随表单提交');
   tabbed.finish();
 
-  // 4) 跨页校验：停在「基础」页保存、仓库地址缺失时，必须自动切到
+  // 4) 跨页校验：停在「基础配置」页保存、仓库地址缺失时，必须自动切到
   //    「代码源」页并把错误标到该菜单项，否则用户看不到出错字段。
   const crossTab = await scenario([run(30)], { repo_url: '' });
   await crossTab.AD.openTaskForm(1); await flush();
@@ -883,16 +885,16 @@ async function taskFormUxChecks() {
   assert.equal(crossTab.requests.filter(r => r.method === 'PUT').length, 0, '校验失败不得提交');
   crossTab.finish();
 
-  // 5) 部署方式的必填项缺失时跳到「构建与发布」页。
+  // 5) 部署方式的必填项缺失时跳到「部署与环境」页。
   const methodMissing = await scenario([run(30)], { deploy_method: 'systemd', service_name: '' });
   await methodMissing.AD.openTaskForm(1); await flush();
   await methodMissing.click('#form-save');
   assert.equal(methodMissing.q('[data-form-tab="build"]').classList.contains('active'), true,
-    '缺 systemd 服务名时应跳到构建与发布页');
+    '缺 systemd 服务名时应跳到部署与环境页');
   assert.match(methodMissing.q('#form-error').textContent, /systemd 服务名/);
   methodMissing.finish();
 
-  // 6) 改过某页后该菜单项出现脏标记；摘要页不因自身输入而标记。
+  // 6) 改过某页后该菜单项出现脏标记；既有非默认配置打开表单时不得误标脏点。
   const dirtyTab = await scenario();
   await dirtyTab.AD.openTaskForm(null); await flush();
   dirtyTab.q('#f-name').value = 'Renamed_task';
@@ -901,79 +903,135 @@ async function taskFormUxChecks() {
   assert.equal(dirtyTab.q('[data-form-tab="basic"]').classList.contains('is-dirty'), true,
     '修改基础页字段后应出现未保存标记');
   assert.equal(dirtyTab.q('[data-form-tab="source"]').classList.contains('is-dirty'), false);
+  // 新建表单的「创建后立即运行一次」位于弹窗底栏（不在某个 Tab 面板内），任意 Tab 可见
+  assert.ok(dirtyTab.q('.footer-check #f-run_on_create'), '新建任务底栏应包含「创建后立即运行一次」');
+  assert.equal(dirtyTab.q('#f-run_on_create').closest('[data-form-panel]'), null, '创建后立即运行不应藏在某个 Tab 面板内');
   dirtyTab.finish();
 
-  // 6b) 既有任务的高级项偏离默认值，不等于「用户改过」：打开表单不得留任何标记，
-  //     否则用户什么都没动却看到脏点，会怀疑自己的配置被动过。
-  const advancedConfigured = await scenario([run(30)], { env_vars: { PURENAV_PORT: '9001' } });
-  await advancedConfigured.AD.openTaskForm(1); await flush();
-  assert.equal(advancedConfigured.q('[data-form-tab="advanced"]').classList.contains('is-dirty'), false,
+  const existingConfigured = await scenario([run(30)], { env_vars: { PURENAV_PORT: '9001' }, git_depth: 5 });
+  await existingConfigured.AD.openTaskForm(1); await flush();
+  assert.equal(existingConfigured.q('[data-form-tab="build"]').classList.contains('is-dirty'), false,
     '存在自定义环境变量也不应在打开表单时显示为已修改');
-  assert.equal(advancedConfigured.q('[data-form-tab="advanced"]').classList.contains('has-config'), false,
-    '既有配置不应单独打标记');
-  // 真正改动后才出现标记。
-  advancedConfigured.q('#f-git_depth').value = '5';
-  advancedConfigured.q('#f-git_depth').fire('input');
+  assert.equal(existingConfigured.q('[data-form-tab="source"]').classList.contains('is-dirty'), false,
+    '非默认拉取深度也不应在打开表单时显示为已修改');
+  // 真正改动后才出现标记（拉取深度已归位到「代码源」页，环境变量归位到「部署与环境」页）。
+  existingConfigured.q('#f-git_depth').value = '3';
+  existingConfigured.q('#f-git_depth').fire('input');
   await flush();
-  assert.equal(advancedConfigured.q('[data-form-tab="advanced"]').classList.contains('is-dirty'), true,
-    '改动高级页字段后必须标记为已修改');
-  advancedConfigured.finish();
+  assert.equal(existingConfigured.q('[data-form-tab="source"]').classList.contains('is-dirty'), true,
+    '改动代码源页拉取深度后必须标记为已修改');
+  existingConfigured.finish();
 
-  // 6c) 触发菜单已拆分为「定时触发」与「Webhook」两项，且启用开关均在第一项：
-  // 6c) 三个开关分居三页：任务总开关在「基础」，定时与 Webhook 各在本页第一项。
-  const triggerSplit = await scenario();
-  await triggerSplit.AD.openTaskForm(1); await flush();
-  assert.ok(triggerSplit.q('[data-form-tab="schedule"]'), '应存在「定时触发」标签页');
-  assert.ok(triggerSplit.q('[data-form-tab="webhook"]'), '应存在「Webhook」标签页');
-  assert.equal(triggerSplit.document.querySelector('[data-form-tab="trigger"]'), null, '原「触发」标签页应已移除');
+  // 6c) 变更检测策略独立于定时/Webhook 启停开关，位于「代码源」页；
+  //     定时触发与 Webhook 触发收敛在「触发与通知」页，且去掉了冗余的「仅手动触发」下拉项。
+  const triggerLogic = await scenario();
+  await triggerLogic.AD.openTaskForm(1); await flush();
+  assert.ok(triggerLogic.q('[data-form-tab="trigger"]'), '应存在「触发与通知」标签页');
+  assert.equal(triggerLogic.q('[data-form-panel="basic"] input').id, 'f-enabled', '基础页第一项应为任务总开关');
 
-  // 「基础」页第一项是任务总开关
-  const firstBasicInput = triggerSplit.q('[data-form-panel="basic"] input');
-  assert.equal(firstBasicInput.id, 'f-enabled', '基础页第一项应为任务总开关');
+  // 变更检测策略归位在「代码源」页，绝不在定时/Webhook 的弱化组内
+  const skipMain = triggerLogic.q('[data-form-panel="source"] #f-skip_if_no_changes');
+  const whForce = triggerLogic.q('[data-form-panel="source"] #f-webhook_force_deploy');
+  assert.ok(skipMain && whForce, '代码源页应存在独立的变更检测主开关与 Webhook 强跑例外开关');
+  assert.equal(skipMain.checked, true, '代码无变化跳过主开关默认开启');
+  assert.equal(whForce.checked, false, 'Webhook 强制部署例外默认关闭');
+  assert.equal(triggerLogic.document.querySelector('[data-form-panel="trigger"] #f-skip_if_no_changes'), null,
+    '无变化跳过开关不应再寄生在触发页');
 
-  // 切到「定时触发」，第一项是定时开关（不再是任务总开关）
-  await triggerSplit.click('[data-form-tab="schedule"]');
-  assert.equal(triggerSplit.q('[data-form-panel="schedule"]').classList.contains('hidden'), false);
-  const firstScheduleInput = triggerSplit.q('[data-form-panel="schedule"] input');
-  assert.equal(firstScheduleInput.id, 'f-schedule_enabled', '定时触发菜单第一项应为定时开关');
-  assert.equal(triggerSplit.document.querySelector('[data-form-panel="schedule"] #f-enabled'), null,
-    '任务总开关不应再出现在定时页');
+  // 触发页：定时类型仅含 interval/cron（不再有冗余 manual）
+  await triggerLogic.click('[data-form-tab="trigger"]');
+  const schedOpts = triggerLogic.q('#f-schedule_type').querySelectorAll('option').map(o => o.value);
+  assert.deepEqual(schedOpts, ['interval', 'cron'], '调度类型不应再包含冗余的 manual 选项');
 
-  // 切到「Webhook」，第一项为启用开关，且含独立的「代码无变化时跳过部署」开关
-  await triggerSplit.click('[data-form-tab="webhook"]');
-  assert.equal(triggerSplit.q('[data-form-panel="webhook"]').classList.contains('hidden'), false);
-  const firstWebhookInput = triggerSplit.q('[data-form-panel="webhook"] input');
-  assert.equal(firstWebhookInput.id, 'f-webhook_enabled', 'Webhook 菜单第一项应为启用开关');
-  const webhookSkipInput = triggerSplit.q('[data-form-panel="webhook"] #f-webhook_skip_if_no_changes');
-  assert.ok(webhookSkipInput, 'Webhook 页应存在独立的代码无变化跳过开关');
-  assert.equal(webhookSkipInput.checked, true, 'Webhook 无变化跳过默认开启');
+  // 关闭定时开关与 Webhook 开关，验证变更检测主开关仍完全独立可配、且提交正确映射
+  triggerLogic.q('#f-schedule_enabled').checked = false;
+  await triggerLogic.q('#f-schedule_enabled').fire('change');
+  triggerLogic.q('#f-webhook_enabled').checked = false;
+  await triggerLogic.q('#f-webhook_enabled').fire('change');
+  assert.equal(skipMain.closest('.section-muted'), null, '关闭定时/Webhook 开关不得弱化变更检测策略');
 
-  // 关闭 Webhook 启用开关与无变化跳过开关并保存（定时跳过开关保持开启）
-  firstWebhookInput.checked = false;
-  webhookSkipInput.checked = false;
-  triggerSplit.enqueue('PUT', '/api/tasks/1', {
-    task: { ...triggerSplit.task, webhook_enabled: false, webhook_skip_if_no_changes: false },
+  whForce.checked = true;
+  await whForce.fire('change');
+  triggerLogic.enqueue('PUT', '/api/tasks/1', {
+    task: { ...triggerLogic.task, schedule_enabled: false, webhook_enabled: false, skip_if_no_changes: true, webhook_skip_if_no_changes: false },
   });
-  await triggerSplit.click('#form-save');
-  const putReq = triggerSplit.requests.filter(r => r.method === 'PUT').at(-1);
+  await triggerLogic.click('#form-save');
+  const putReq = triggerLogic.requests.filter(r => r.method === 'PUT').at(-1);
   assert.equal(putReq.body.webhook_enabled, false, '表单应提交 webhook_enabled 字段');
-  assert.equal(putReq.body.webhook_skip_if_no_changes, false, '表单应提交 webhook_skip_if_no_changes 字段');
-  assert.equal(putReq.body.skip_if_no_changes, true, 'Webhook 跳过开关不应影响定时跳过开关');
-  assert.equal(putReq.body.enabled, true, '表单应提交任务总开关字段');
-  assert.equal(putReq.body.schedule_enabled, true, '表单应提交定时开关字段');
-  triggerSplit.finish();
+  assert.equal(putReq.body.schedule_enabled, false, '表单应提交 schedule_enabled 字段');
+  assert.equal(putReq.body.skip_if_no_changes, true, '主开关保持开启');
+  assert.equal(putReq.body.webhook_skip_if_no_changes, false, '勾选 Webhook 强跑例外应提交 webhook_skip_if_no_changes=false');
 
-  // 6d) 摘要页把三个开关分开陈述，避免读者分不清暂停与只关定时。
+  // 关闭变更检测主开关后隐藏子开关，并提交两者均为 false
+  skipMain.checked = false;
+  await skipMain.fire('change');
+  assert.equal(triggerLogic.q('#webhook-force-wrap').classList.contains('hidden'), true, '主开关关闭时应隐藏 Webhook 强跑子开关');
+  triggerLogic.enqueue('PUT', '/api/tasks/1', {
+    task: { ...triggerLogic.task, skip_if_no_changes: false, webhook_skip_if_no_changes: false },
+  });
+  await triggerLogic.click('#form-save');
+  const putReq2 = triggerLogic.requests.filter(r => r.method === 'PUT').at(-1);
+  assert.equal(putReq2.body.skip_if_no_changes, false);
+  assert.equal(putReq2.body.webhook_skip_if_no_changes, false);
+  triggerLogic.finish();
+
+  // 6c-2) 旧数据 schedule_type='manual' 打开表单自动映射为「定时未启用」
+  const legacyManual = await scenario([run(30)], { schedule_type: 'manual', schedule_expression: '', schedule_enabled: true });
+  await legacyManual.AD.openTaskForm(1); await flush();
+  assert.equal(legacyManual.q('#f-schedule_enabled').checked, false, '旧数据 manual 应自动映射为定时关闭');
+  assert.equal(legacyManual.q('#f-schedule_type').value, 'interval');
+  assert.equal(legacyManual.q('#f-schedule_expression').value, '1h');
+  legacyManual.finish();
+
+  // 6c-3) 来源模式分段切换（纯 Docker Compose）：Git 下拉绝不混入 compose_inline；
+  //       切到纯 Compose 后隐藏代码源/打包/发布/回滚，提交时清空残留 Git 字段且不报仓库必填错
+  const pureCompose = await scenario();
+  await pureCompose.AD.openTaskForm(null); await flush();
+  const gitMethodOpts = pureCompose.q('#f-deploy_method').querySelectorAll('option').map(o => o.value);
+  assert.equal(gitMethodOpts.includes('compose_inline'), false, 'Git 仓库部署方式下拉不应包含无仓库的 compose_inline');
+  pureCompose.q('#f-name').value = 'Pure_compose_app';
+  pureCompose.q('#f-repo_url').value = 'https://example.test/should-be-cleared.git';
+  await pureCompose.click('[data-source-mode="compose_inline"]');
+  await flush();
+  assert.equal(pureCompose.q('[data-source-mode="compose_inline"]').classList.contains('active'), true);
+  assert.equal(pureCompose.q('[data-form-tab="source"]').classList.contains('hidden'), true, '纯 Compose 应隐藏代码源 Tab');
+  assert.equal(pureCompose.q('#method-select-wrap').classList.contains('hidden'), true, '纯 Compose 应隐藏 Git 部署方式下拉');
+  assert.equal(pureCompose.q('#release-section').classList.contains('hidden'), true, '纯 Compose 应隐藏发布目录区块');
+  assert.equal(pureCompose.q('#rollback-section').classList.contains('hidden'), true, '纯 Compose 应隐藏回滚区块');
+  assert.equal(pureCompose.q('#prepare-script-collapsible').classList.contains('hidden'), false, '纯 Compose 应将准备脚本折叠为可选高级项');
+  pureCompose.q('#f-compose_content').value = 'services:\n  web:\n    image: nginx:alpine\n';
+  pureCompose.enqueue('POST', '/api/tasks', { task: { id: 99, name: 'Pure_compose_app', deploy_method: 'compose_inline' } });
+  pureCompose.enqueue('GET', '/api/tasks/99', { task: { id: 99, name: 'Pure_compose_app', deploy_method: 'compose_inline', compose_content: 'services:\n  web:\n    image: nginx:alpine\n' } });
+  await pureCompose.click('#form-save');
+  const composePost = pureCompose.requests.filter(r => r.method === 'POST' && r.url === '/api/tasks').at(-1);
+  assert.ok(composePost, '纯 Compose 不填仓库地址应允许直接创建');
+  assert.equal(composePost.body.deploy_method, 'compose_inline', '纯 Compose 应提交 deploy_method=compose_inline');
+  assert.equal(composePost.body.repo_url, '', '纯 Compose 提交时必须清空残留 repo_url');
+  assert.equal(composePost.body.repo_branch, '', '纯 Compose 提交时必须清空残留 repo_branch');
+  assert.equal(composePost.body.skip_if_no_changes, false, '纯 Compose 不走无变化跳过');
+  pureCompose.finish();
+
+  // 6c-4) 各部署方式回滚区块按能力精确显隐（artifact / docker / docker_compose / rsync 隐藏回滚）
+  const noRollback = await scenario([run(30)], { deploy_method: 'docker_compose', rollback_script: '' });
+  await noRollback.AD.openTaskForm(1); await flush();
+  assert.equal(noRollback.q('#rollback-section').classList.contains('hidden'), true, 'docker_compose 不应显示回滚脚本区块');
+  noRollback.q('#f-deploy_method').value = 'systemd';
+  await noRollback.q('#f-deploy_method').fire('change');
+  assert.equal(noRollback.q('#rollback-section').classList.contains('hidden'), false, 'systemd 应显示回滚脚本区块');
+  noRollback.finish();
+
+  // 6d) 底部实时配置摘要把三个开关与变更检测分开陈述，随时可读。
   {
     const summaryTest = await scenario([run(30)]);
     await summaryTest.AD.openTaskForm(1); await flush();
     summaryTest.q('#f-schedule_enabled').checked = false;
-    summaryTest.q('#f-schedule_enabled').fire('change');
-    await summaryTest.click('[data-form-tab="summary"]');
-    const summaryText = summaryTest.q('[data-form-panel="summary"]').textContent;
+    await summaryTest.q('#f-schedule_enabled').fire('change');
+    const summaryText = summaryTest.q('#config-summary').textContent;
     assert.ok(/任务：已启用/.test(summaryText), '摘要应单独说明任务总开关状态: ' + summaryText.slice(0, 200));
     assert.ok(/定时：已停用/.test(summaryText), '摘要应说明定时已停用: ' + summaryText.slice(0, 200));
     assert.ok(/Webhook：/.test(summaryText), '摘要应说明 Webhook 状态: ' + summaryText.slice(0, 200));
+    assert.ok(/变更检测：/.test(summaryText), '摘要应说明变更检测策略: ' + summaryText.slice(0, 200));
+    assert.ok(summaryTest.q('#config-summary-oneliner').textContent.includes('定时已停用'), '一行摘要应同步更新');
     summaryTest.finish();
   }
 
@@ -1107,8 +1165,12 @@ function styleChecks() {
   // 分页表单：左侧固定导航 + 右侧固定高度内容区；移动端改为顶部横滚胶囊。
   assert.match(rule('.form-tabs'), /grid-template-columns:\s*148px/, '分页容器应为左导航+内容两列');
   assert.match(rule('.form-tab-nav'), /flex-direction:\s*column;/, '桌面端导航应竖排');
-  assert.match(rule('.form-tab-panels'), /height:\s*390px;/, '内容区高度必须固定，避免切页跳动');
+  assert.match(rule('.form-tab-panels'), /height:\s*450px;/, '内容区高度必须固定，避免切页跳动');
   assert.match(rule('.form-tab-panels'), /overflow-y:\s*auto;/, '内容超高时应在面板内滚动');
+  assert.match(rule('.form-tab-panels'), /overflow-x:\s*hidden;/, '内容区不得出现横向滚动条');
+  assert.match(rule('.source-mode-card'), /white-space:\s*normal;/, '来源模式卡片必须允许文本换行，避免被全局 button nowrap 撑爆');
+  assert.match(rule('.source-mode-card'), /min-width:\s*0;/, '来源模式卡片必须设置 min-width: 0 防止网格溢出');
+  assert.match(rule('.footer-check'), /margin-right:\s*auto;/, '新建任务底栏复选框应靠左与右侧按钮分离');
   assert.match(rule('.form-tab-btn.active'), /background:\s*var\(--accent-soft\);/);
   assert.match(rule('.form-tab-btn.has-error'), /color:\s*var\(--danger\);/);
   // 「有非默认配置」必须是空心点，否则与「有未保存修改」的实心点无法区分。
@@ -1180,12 +1242,10 @@ async function refactorChecks() {
   await methodSel.fire('change'); await flush();
   assert.equal(basicPanel.classList.contains('hidden'), false, '切换部署方式后仍在基础页');
   assert.equal(sourcePanel.classList.contains('hidden'), true, '切到 docker_compose 时代码源面板不得串入基础页');
-  methodSel.value = 'compose_inline';
-  await methodSel.fire('change'); await flush();
+  await form.click('[data-source-mode="compose_inline"]'); await flush();
   assert.equal(sourceTab.classList.contains('hidden'), true, '无仓库方式应隐藏代码源标签');
   assert.equal(sourcePanel.classList.contains('hidden'), true, '无仓库方式应隐藏代码源面板');
-  methodSel.value = 'docker';
-  await methodSel.fire('change'); await flush();
+  await form.click('[data-source-mode="git"]'); await flush();
   assert.equal(sourceTab.classList.contains('hidden'), false, '切回需仓库方式后恢复代码源标签');
   assert.equal(sourcePanel.classList.contains('hidden'), true, '仍在基础页时代码源面板必须保持隐藏');
   form.finish();

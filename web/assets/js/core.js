@@ -285,16 +285,17 @@ window.AD.views = window.AD.views || {};
     rsync: ['rsync_target'],
   };
   AD.REPO_FREE_METHODS = ['compose_inline'];
+  AD.ROLLBACK_METHODS = ['release', 'systemd', 'script'];
   AD.METHOD_DESCRIPTIONS = {
     artifact: '拉取代码并按打包路径生成 .tar.gz 产物，不发布、不切换软链。',
     script: '在源码目录执行你提供的部署脚本，发布过程完全由脚本控制。',
-    release: '打包到 releases/N 并把 current 软链切换到新版本，可在发布后执行脚本。',
-    systemd: '切换软链后重启指定的 systemd 服务并校验状态（在本机执行，不是远程服务器）。',
-    docker: '在发布目录构建镜像；只有填写启动命令才会创建或更新容器。',
-    docker_compose: '在发布目录执行 docker compose up -d --build 更新服务。',
-    compose_inline: '直接使用你填写的 compose 内容启动服务：不拉取仓库、不构建镜像，'
-      + '每次部署先拉取镜像再 up。相对路径（如 ./data）以固定工作目录为基准，升级不会清空数据。',
-    rsync: '把发布目录同步到目标路径；只有配置了目标目录才会更新本地软链。',
+    release: '打包到 releases/N 并把 current 软链切换到新版本，可在发布后执行脚本并支持一键回滚。',
+    systemd: '切换软链后重启指定的 systemd 服务并校验状态，支持本机或远程主机并支持一键回滚。',
+    docker: '在发布目录构建镜像；仅在填写启动命令时创建或更新容器（不支持软链回滚）。',
+    docker_compose: '在发布目录执行 docker compose up -d --build 更新服务，任务环境变量会自动写入 .env。',
+    compose_inline: '直接填写 docker-compose.yml 正文启动服务：不拉取仓库、不构建镜像，'
+      + '每次部署先拉取最新镜像再 up；相对路径（如 ./data）持久化在固定目录，升级不会清空数据。',
+    rsync: '把发布目录同步到目标路径；填写目标目录时同步更新本地 current 软链。',
   };
 
   AD.ICONS = {

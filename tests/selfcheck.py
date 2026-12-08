@@ -1837,7 +1837,7 @@ def run() -> int:
         check("发布列表可读取", response.status_code == 200)
         check("存在发布版本", response.json()["releases"], response.text[:200])
 
-        # --- second run should skip (no code change) ----------------
+        # --- second manual run should force-deploy (manual ignores skip_if_no_changes) ---
         response = client.post(f"/api/tasks/{task_id}/run")
         run2 = response.json()["run_id"]
         deadline = time.monotonic() + 60
@@ -1848,8 +1848,21 @@ def run() -> int:
             if status2 not in ("queued", "running"):
                 break
             time.sleep(0.4)
-        check("无变化时运行被跳过", status2 == "skipped",
+        check("手动运行无变化时始终强制执行", status2 == "success",
               f"状态 {status2}，错误 {detail2.get('error')}")
+
+        # --- scheduled run with no code change should skip ---
+        sched_run = service.scheduler.run_now(task_id, trigger="schedule")
+        deadline = time.monotonic() + 60
+        sched_status = "queued"
+        while time.monotonic() < deadline:
+            sched_detail = client.get(f"/api/runs/{sched_run}").json()["run"]
+            sched_status = sched_detail["status"]
+            if sched_status not in ("queued", "running"):
+                break
+            time.sleep(0.4)
+        check("定时触发无变化时运行被跳过", sched_status == "skipped",
+              f"状态 {sched_status}，错误 {sched_detail.get('error')}")
 
         # --- rollback runs in the background ------------------------
         # 回滚已改为后台执行：接口立即返回 202 与 run_id，随后作为一条
@@ -2376,8 +2389,8 @@ def run() -> int:
         check("恢复任务总开关成功", restore_all.status_code == 200
               and restore_all.json()["task"]["enabled"] is True, restore_all.text[:150])
 
-        # --- 定时与 Webhook 的「代码无变化跳过」开关独立生效 ------------
-        # 1) Webhook 关闭跳过、定时保持跳过：Webhook 无变化也正常部署，手动/定时仍跳过。
+        # --- 定时、Webhook 与手动运行的「代码无变化跳过」策略独立生效 ------
+        # 1) 主开关开启 + Webhook 强跑例外：Webhook 无变化正常部署、手动运行强制部署、定时触发跳过。
         wh_no_skip = client.put(
             f"/api/tasks/{webhook_id}",
             json={"skip_if_no_changes": True, "webhook_skip_if_no_changes": False},
@@ -2399,7 +2412,17 @@ def run() -> int:
             time.sleep(0.4)
         check("Webhook 关闭跳过后无变化仍正常部署", wh_deploy_status == "success", wh_deploy_status)
 
-        sched_skip_run = client.post(f"/api/tasks/{webhook_id}/run").json()["run_id"]
+        manual_force_run = client.post(f"/api/tasks/{webhook_id}/run").json()["run_id"]
+        deadline = time.monotonic() + 60
+        manual_force_status = "queued"
+        while time.monotonic() < deadline:
+            manual_force_status = client.get(f"/api/runs/{manual_force_run}").json()["run"]["status"]
+            if manual_force_status not in ("queued", "running"):
+                break
+            time.sleep(0.4)
+        check("手动运行无变化始终强制执行", manual_force_status == "success", manual_force_status)
+
+        sched_skip_run = service.scheduler.run_now(webhook_id, trigger="schedule")
         deadline = time.monotonic() + 60
         sched_skip_status = "queued"
         while time.monotonic() < deadline:
@@ -2407,9 +2430,9 @@ def run() -> int:
             if sched_skip_status not in ("queued", "running"):
                 break
             time.sleep(0.4)
-        check("定时/手动开关保持开启时无变化仍跳过", sched_skip_status == "skipped", sched_skip_status)
+        check("定时开关保持开启时无变化仍跳过", sched_skip_status == "skipped", sched_skip_status)
 
-        # 2) 反过来：定时关闭跳过、Webhook 开启跳过：Webhook 无变化跳过，手动/定时正常部署。
+        # 2) 反过来：定时关闭跳过、Webhook 开启跳过：Webhook 无变化跳过，定时触发正常部署。
         sched_no_skip = client.put(
             f"/api/tasks/{webhook_id}",
             json={"skip_if_no_changes": False, "webhook_skip_if_no_changes": True},
@@ -2431,7 +2454,7 @@ def run() -> int:
             time.sleep(0.4)
         check("Webhook 开启跳过时不受定时开关影响仍跳过", wh_skip_status == "skipped", wh_skip_status)
 
-        sched_deploy_run = client.post(f"/api/tasks/{webhook_id}/run").json()["run_id"]
+        sched_deploy_run = service.scheduler.run_now(webhook_id, trigger="schedule")
         deadline = time.monotonic() + 60
         sched_deploy_status = "queued"
         while time.monotonic() < deadline:

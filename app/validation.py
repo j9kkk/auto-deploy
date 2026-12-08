@@ -166,22 +166,26 @@ def validate_task_payload(
         )
 
     # --- repository ----------------------------------------------------
+    repo_free = _resolved_method(payload, existing) in deployer.REPO_FREE_METHODS
     if has("repo_url") or not partial:
-        repo_url = _clean_str(payload.get("repo_url") or existing.get("repo_url"), limit=1000)
+        repo_url = _clean_str(payload.get("repo_url") if has("repo_url") else existing.get("repo_url"), limit=1000)
         # 不依赖仓库的部署方式（compose 内容直填）没有代码可拉，仓库地址留空是
         # 合法状态；其它方式仍然必须填写。
-        repo_free = _resolved_method(payload, existing) in deployer.REPO_FREE_METHODS
         if repo_url or not repo_free:
             problem = gitops.validate_repo_url(repo_url)
             if problem:
                 errors["repo_url"] = problem
-        out["repo_url"] = repo_url
+        out["repo_url"] = "" if repo_free and not repo_url else repo_url
     if has("repo_branch") or not partial:
-        branch = _clean_str(payload.get("repo_branch") or existing.get("repo_branch") or "main", limit=200)
-        problem = gitops.validate_branch(branch)
-        if problem:
-            errors["repo_branch"] = problem
-        out["repo_branch"] = branch
+        raw_branch = payload.get("repo_branch") if has("repo_branch") else existing.get("repo_branch")
+        if repo_free and not _clean_str(raw_branch, limit=200):
+            out["repo_branch"] = ""
+        else:
+            branch = _clean_str(raw_branch or "main", limit=200)
+            problem = gitops.validate_branch(branch)
+            if problem:
+                errors["repo_branch"] = problem
+            out["repo_branch"] = branch
     if has("repo_subdir") or not partial:
         subdir = _clean_str(payload.get("repo_subdir", existing.get("repo_subdir", "")), limit=500)
         if subdir:

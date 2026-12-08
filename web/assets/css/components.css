@@ -186,7 +186,7 @@ input::placeholder, textarea::placeholder { color: var(--text-faint); }
   display: grid;
   grid-template-columns: 148px minmax(0, 1fr);
   gap: 0;
-  min-height: 390px;
+  min-height: 450px;
 }
 .form-tab-nav {
   display: flex; flex-direction: column; gap: 2px;
@@ -220,19 +220,164 @@ input::placeholder, textarea::placeholder { color: var(--text-faint); }
 }
 .form-tab-panels {
   min-width: 0;
-  height: 390px;
+  height: 450px;
+  max-height: 62vh;
   overflow-y: auto;
-  padding-right: 6px;
-  scrollbar-width: thin; scrollbar-color: var(--border-strong) var(--bg-input);
+  overflow-x: hidden;
+  padding-right: 8px;
+  scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent;
+}
+.form-tab-panels::-webkit-scrollbar { width: 6px; height: 6px; }
+.form-tab-panels::-webkit-scrollbar-track { background: transparent; }
+.form-tab-panels::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
 }
 .form-tab-panel:first-child > .section-title:first-child { margin-top: 0; }
 .form-tab-panel .section-title {
-  margin: 16px 0 8px; font-size: 12px; color: var(--text-dim);
+  margin: 12px 0 6px; font-size: 12px; color: var(--text-dim);
   letter-spacing: .02em;
 }
 .form-tab-panel .section-title:first-of-type { margin-top: 0; }
+.form-tab-panel .field { margin-bottom: 10px; }
+
+/* 部署来源分段切换（Git 仓库 vs 纯 Docker Compose） */
+.source-mode-switch {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.source-mode-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  width: 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color .15s, background .15s, box-shadow .15s;
+}
+.source-mode-card:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-panel);
+}
+.source-mode-card.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.source-mode-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.source-mode-card.active .source-mode-title { color: var(--accent-hover); }
+.source-mode-sub {
+  font-size: 12px;
+  color: var(--text-faint);
+  line-height: 1.4;
+}
+
+/* 嵌套从属开关（如「Webhook 触发时强制部署」） */
+.sub-switch-wrap {
+  margin: 4px 0 6px 14px;
+  padding-left: 14px;
+  border-left: 2px solid var(--border-strong);
+}
+
+/* 可折叠高级区块（如纯 Compose 的可选前置准备脚本） */
+.form-collapsible {
+  margin-top: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  padding: 8px 12px;
+}
+.form-collapsible > summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-dim);
+  user-select: none;
+}
+.form-collapsible[open] > summary { margin-bottom: 10px; color: var(--text); }
+
+/* 表单底部实时配置摘要折叠条 */
+.form-summary-bar {
+  margin-top: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  padding: 8px 12px;
+}
+.form-summary-bar > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--text-dim);
+  list-style: none;
+  user-select: none;
+}
+.form-summary-bar > summary::-webkit-details-marker { display: none; }
+.form-summary-label {
+  font-weight: 600;
+  color: var(--text);
+  flex: none;
+}
+.form-summary-oneliner {
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+.form-summary-toggle {
+  font-size: 11.5px;
+  color: var(--accent-hover);
+  flex: none;
+}
+.form-summary-bar .config-summary {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--text-dim);
+}
+
+/* 弹窗底栏复选框（创建后立即运行） */
+.footer-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-right: auto;
+  font-size: 13px;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+.footer-check input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
 
 @media (max-width: 720px) {
+  .source-mode-switch { grid-template-columns: 1fr; }
   .form-tabs { grid-template-columns: 1fr; min-height: 0; }
   .form-tab-nav {
     flex-direction: row; overflow-x: auto; gap: 4px;

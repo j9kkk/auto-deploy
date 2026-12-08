@@ -14,6 +14,7 @@ window.AD = window.AD || {};
   const METHOD_FIELD_ALL = AD.METHOD_FIELD_ALL;
   const METHOD_REQUIRED = AD.METHOD_REQUIRED;
   const REPO_FREE_METHODS = AD.REPO_FREE_METHODS;
+  const ROLLBACK_METHODS = AD.ROLLBACK_METHODS || ['release', 'systemd', 'script'];
   const METHOD_DESCRIPTIONS = AD.METHOD_DESCRIPTIONS;
 
   AD.openTaskForm = async function (taskId, formOpts) {
@@ -55,6 +56,40 @@ window.AD = window.AD || {};
     const boundInList = (AD.state.credentials || []).some((c) => String(c.id) === boundCredentialId);
     const initialAuth = boundCredentialId ? 'credential' : (t.has_token ? 'token' : 'none');
     const initialMethod = t.deploy_method || 'script';
+    const initialRepoFree = REPO_FREE_METHODS.includes(initialMethod);
+    const initialGitMethod = initialRepoFree ? 'docker_compose' : initialMethod;
+    const GIT_METHOD_GROUPS = [
+      ['容器部署', ['docker_compose', 'docker']],
+      ['常规与脚本部署', ['script', 'systemd', 'release']],
+      ['同步与打包', ['rsync', 'artifact']],
+    ];
+    const stageMap = new Map(STAGE_LABELS.map(([val, label, hint]) => [val, [label, hint]]));
+    const gitMethodOptionsHtml = GIT_METHOD_GROUPS.map(([groupLabel, keys]) => {
+      const opts = keys
+        .filter((val) => stageMap.has(val))
+        .map((val) => {
+          const [label, hint] = stageMap.get(val);
+          return `<option value="${a(val)}"${initialGitMethod === val ? ' selected' : ''}>${e(label)} — ${e(hint)}</option>`;
+        }).join('');
+      return `<optgroup label="${a(groupLabel)}">${opts}</optgroup>`;
+    }).join('');
+    const initialHasLegacyRollback = Boolean((t.rollback_script || '').trim());
+    const initialHasPrepare = Boolean((t.prepare_script || '').trim());
+
+    // 旧数据 schedule_type='manual' 统一收敛为「定时触发开关关闭」，保留可用默认表达式方便一键开启。
+    const rawSchedType = t.schedule_type || 'interval';
+    const initialScheduleEnabled = rawSchedType === 'manual'
+      ? false
+      : (t.schedule_enabled === undefined ? true : Boolean(t.schedule_enabled));
+    const initialScheduleType = rawSchedType === 'cron' ? 'cron' : 'interval';
+    const initialScheduleExpr = (rawSchedType === 'manual' || !t.schedule_expression)
+      ? (scheduleDefaults[initialScheduleType] || (initialScheduleType === 'cron' ? '0 * * * *' : '1h'))
+      : t.schedule_expression;
+
+    // 变更检测策略：统一主开关 + 可选「Webhook 触发时强制部署（忽略无变化跳过）」例外。
+    const initialSkipMain = t.skip_if_no_changes === undefined ? true : Boolean(t.skip_if_no_changes);
+    const initialWebhookForce = initialSkipMain && (t.webhook_skip_if_no_changes === false);
+
     const boundHostId = t.host_id != null ? String(t.host_id) : '';
     const hostOptions = hostList.map((h) => {
       const target = h.host_target || h.target || '';
@@ -64,11 +99,6 @@ window.AD = window.AD || {};
     const hostPlaceholder = boundHostId && !hostList.some((h) => String(h.id) === boundHostId)
       ? `<option value="${a(boundHostId)}" selected>（主机 #${a(boundHostId)}）当前绑定的主机已不存在</option>`
       : '';
-    const hostHint = hostsError
-      ? '主机列表加载失败；已保留当前绑定，可稍后重试。'
-      : (hostList.length
-        ? '选择主机后，代码拉取仍在控制机完成，构建与部署在目标主机执行（目标机需装 rsync 与构建工具）。'
-        : '还没有配置远程主机；任务将在本机执行。可到「主机」页添加。');
 
     const credentialOptions = (AD.state.credentials || []).map((c) =>
       `<option value="${c.id}"${boundCredentialId === String(c.id) ? ' selected' : ''}>${e(c.name)}（${e(c.kind_label || c.kind)}）</option>`).join('');
@@ -84,13 +114,10 @@ window.AD = window.AD || {};
       <div class="form-tabs">
         <nav class="form-tab-nav" role="tablist" aria-label="任务配置分类">
           ${[
-            ['basic', '基础'],
+            ['basic', '基础配置'],
             ['source', '代码源'],
-            ['build', '构建与发布'],
-            ['schedule', '定时触发'],
-            ['webhook', 'Webhook'],
-            ['advanced', '高级'],
-            ['summary', '摘要'],
+            ['build', '部署与环境'],
+            ['trigger', '触发与通知'],
           ].map(([key, label], index) => `
             <button type="button" class="form-tab-btn${index === 0 ? ' active' : ''}"
                     role="tab" data-form-tab="${key}" id="tab-btn-${key}"
@@ -104,14 +131,14 @@ window.AD = window.AD || {};
         <div class="form-tab-panels">
           <section class="form-tab-panel" role="tabpanel" id="tab-panel-basic" data-form-panel="basic" aria-labelledby="tab-btn-basic">
             ${switchRow('f-enabled', (t.enabled === undefined ? true : t.enabled), '启用任务',
-              '任务总开关：关闭后定时与 Webhook 都不会触发，手动运行不受影响')}
+              '任务总开关：关闭后定时与 Webhook 均不触发，手动点击运行不受影响')}
 
             <div class="section-title">任务标识</div>
             <div class="form-grid cols-2">
               <div class="field">
                 <label for="f-name">任务名（唯一标识）<span class="req">*</span></label>
                 <input type="text" id="f-name" value="${a(t.name || '')}" placeholder="例如：blog_frontend" aria-describedby="task-name-hint" spellcheck="false">
-                <div id="task-name-hint" class="hint">全局唯一，不区分大小写；仅允许 1–80 个英文字母或下划线，不允许中文、数字、空格和连字符。任务名用于工作目录名称，中文说明请填写备注。${isEdit && !/^[A-Za-z_]{1,80}$/.test(t.name || '') ? ' 当前是旧版名称，可原样保留；修改名称时必须符合新规则。' : ''}</div>
+                <div id="task-name-hint" class="hint">1–80 位英文字母或下划线（全局唯一，用作目录名），中文说明请填备注。${isEdit && !/^[A-Za-z_]{1,80}$/.test(t.name || '') ? ' 当前是旧版名称，可原样保留；改名需符合新规则。' : ''}</div>
               </div>
               <div class="field">
                 <label for="f-description">备注</label>
@@ -119,15 +146,32 @@ window.AD = window.AD || {};
               </div>
             </div>
 
-            <div class="section-title">部署方式</div>
+            <div class="section-title">部署来源与方式</div>
+            <div class="source-mode-switch" role="group" aria-label="部署来源模式">
+              <button type="button" class="source-mode-card${initialRepoFree ? '' : ' active'}"
+                      data-source-mode="git" aria-pressed="${initialRepoFree ? 'false' : 'true'}">
+                <span class="source-mode-title">从 Git 仓库部署</span>
+                <span class="source-mode-sub">拉取代码并构建、打包或发布</span>
+              </button>
+              <button type="button" class="source-mode-card${initialRepoFree ? ' active' : ''}"
+                      data-source-mode="compose_inline" aria-pressed="${initialRepoFree ? 'true' : 'false'}">
+                <span class="source-mode-title">纯 Docker Compose（无需仓库）</span>
+                <span class="source-mode-sub">直接填写 compose 正文，不需 Git 地址</span>
+              </button>
+            </div>
+
             <div class="form-grid cols-2">
-              <div class="field span-2">
-                <label for="f-deploy_method" class="hidden">部署方式</label>
+              <div class="field span-2" id="method-select-wrap">
+                <label for="f-deploy_method">部署方式</label>
                 <select id="f-deploy_method">
-                  ${STAGE_LABELS.map(([val, label, hint]) =>
-                    `<option value="${a(val)}"${initialMethod === val ? ' selected' : ''}>${e(label)} — ${e(hint)}</option>`).join('')}
+                  ${gitMethodOptionsHtml}
                 </select>
                 <div class="hint" id="method-desc"></div>
+              </div>
+              <div class="field span-2 hidden" id="compose-inline-banner">
+                <div class="alert info" style="margin:0">
+                  已切换为「纯 Docker Compose 部署」：不需要 Git 仓库地址、认证或代码变更检测。请在下一步「部署与环境」直接填写 Compose 正文与环境变量，挂载的相对路径将持久化在固定目录（<code>data/persistent/task-&lt;id&gt;/</code>）。
+                </div>
               </div>
             </div>
 
@@ -140,13 +184,13 @@ window.AD = window.AD || {};
                   ${hostPlaceholder}
                   ${hostOptions}
                 </select>
-                <div class="hint" id="host-desc">${hostHint}</div>
+                <div class="hint" id="host-desc"></div>
               </div>
             </div>
           </section>
 
           <section class="form-tab-panel hidden" role="tabpanel" id="tab-panel-source" data-form-panel="source" aria-labelledby="tab-btn-source">
-            <div class="section-title">仓库</div>
+            <div class="section-title">仓库与拉取</div>
             <div class="form-grid cols-2">
               <div class="field span-2">
                 <label for="f-repo_url">仓库地址<span class="req">*</span></label>
@@ -163,9 +207,14 @@ window.AD = window.AD || {};
                 <input type="text" id="f-repo_subdir" value="${a(t.repo_subdir || '')}" placeholder="例如 frontend/">
                 <div class="hint">留空表示仓库根目录</div>
               </div>
+              <div class="field">
+                <label for="f-git_depth">拉取深度</label>
+                <input type="number" id="f-git_depth" min="0" max="10000" value="${a(t.git_depth !== undefined ? t.git_depth : 1)}">
+                <div class="hint">1 = 浅克隆（最快）；0 = 完整历史</div>
+              </div>
             </div>
 
-            <div class="section-title">认证</div>
+            <div class="section-title">仓库认证</div>
             <div class="form-grid cols-2">
               <div class="field span-2">
                 <div class="auth-options">
@@ -199,105 +248,143 @@ window.AD = window.AD || {};
               </div>
               <div class="field span-2 hidden" id="auth-protocol-hint"></div>
             </div>
+
+            <div class="section-title">变更检测策略</div>
+            ${switchRow('f-skip_if_no_changes', initialSkipMain,
+              '代码无变化时跳过部署',
+              '与定时/Webhook 开关无关：自动触发拉取后若提交哈希未变化则标记「已跳过」；手动点击「运行」始终强制执行')}
+            <div class="sub-switch-wrap${initialSkipMain ? '' : ' hidden'}" id="webhook-force-wrap">
+              ${switchRow('f-webhook_force_deploy', initialWebhookForce,
+                'Webhook 触发时强制部署（忽略无变化跳过）',
+                '适用于镜像更新等外部事件通过 Webhook 回调，即便 Git 提交未变化也需要重新部署的场景')}
+            </div>
           </section>
 
           <section class="form-tab-panel hidden" role="tabpanel" id="tab-panel-build" data-form-panel="build" aria-labelledby="tab-btn-build">
-            <div data-repo-only>
-              <div class="section-title">构建</div>
+            <div id="method-core-section">
+              <div class="section-title" id="method-core-title">部署配置</div>
               <div class="form-grid cols-2">
-                <div class="field span-2">
+                <div class="field span-2" data-method-field="compose_inline">
+                  <label for="f-compose_content">Compose 内容（docker-compose.yml）<span class="req req-compose_content hidden">*</span></label>
+                  <textarea id="f-compose_content" rows="12" spellcheck="false"
+                            placeholder="# docker-compose.yml&#10;services:&#10;  app:&#10;    image: ghcr.io/owner/app:latest&#10;    pull_policy: always&#10;    ports:&#10;      - &quot;8080:80&quot;&#10;    volumes:&#10;      - ./data:/data">${e(t.compose_content || '')}</textarea>
+                  <div class="hint">直接粘贴 compose 正文，每次运行先 <code class="code-inline">docker compose pull</code> 再 <code class="code-inline">up</code>。相对路径（如 <code class="code-inline">./data</code>）以持久化目录 <code class="code-inline">data/persistent/task-&lt;id&gt;/</code>（远程主机为 <code class="code-inline">&lt;base_dir&gt;/persistent/&lt;任务名&gt;/</code>）为基准，跨部署稳定不清空数据。镜像用 latest 时建议同时写 <code class="code-inline">pull_policy: always</code>。</div>
+                </div>
+                <div class="field" data-method-field="systemd">
+                  <label for="f-service_name">systemd 服务名<span class="req req-service_name hidden">*</span></label>
+                  <input type="text" id="f-service_name" value="${a(t.service_name || '')}" placeholder="myapp.service">
+                </div>
+                <div class="field" data-method-field="docker">
+                  <label for="f-docker_image">镜像名称<span class="req req-docker_image hidden">*</span></label>
+                  <input type="text" id="f-docker_image" value="${a(t.docker_image || '')}" placeholder="myapp:latest">
+                </div>
+                <div class="field span-2" data-method-field="docker_compose">
+                  <label for="f-docker_compose_file">Compose 文件路径</label>
+                  <input type="text" id="f-docker_compose_file" value="${a(t.docker_compose_file || '')}" placeholder="docker-compose.yml">
+                  <div class="hint">相对于仓库目录（或子目录），留空默认 <code class="code-inline">docker-compose.yml</code></div>
+                </div>
+                <div class="field span-2" data-method-field="docker">
+                  <label for="f-docker_command">容器启动命令（可选）</label>
+                  <textarea id="f-docker_command" rows="3" placeholder="docker rm -f myapp || true&#10;docker run -d --name myapp -p 8080:80 myapp:latest">${e(t.docker_command || '')}</textarea>
+                  <div class="hint">留空则只执行 <code class="code-inline">docker build</code>，不启动或重建容器</div>
+                </div>
+                <div class="field span-2" data-method-field="rsync">
+                  <label for="f-rsync_target">rsync 目标<span class="req req-rsync_target hidden">*</span></label>
+                  <input type="text" id="f-rsync_target" value="${a(t.rsync_target || '')}" placeholder="user@host:/var/www/myapp/">
+                </div>
+                <div class="field" data-method-field="rsync">
+                  <label for="f-rsync_options">rsync 参数</label>
+                  <input type="text" id="f-rsync_options" value="${a(t.rsync_options || '-az --delete')}">
+                </div>
+                <div class="field span-2" data-method-field="script release systemd">
+                  <label for="f-deploy_script">部署脚本<span class="req req-deploy_script hidden">*</span></label>
+                  <textarea id="f-deploy_script" rows="4" placeholder="# 发布后动作，例如&#10;systemctl restart myapp">${e(t.deploy_script || '')}</textarea>
+                  <div class="hint" id="deploy-script-hint">在发布完成后执行；使用「自定义脚本」方式时必填</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="section-title">环境变量 / .env</div>
+            <div class="form-grid cols-2">
+              <div class="field span-2">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                  <label for="f-env_vars" style="margin:0">环境变量 / .env 内容</label>
+                  <div style="display:flex;gap:6px;align-items:center">
+                    <input type="file" id="env-file-input" accept=".env,text/plain" class="hidden">
+                    <button type="button" class="sm" id="env-import-btn">导入 .env 文件</button>
+                  </div>
+                </div>
+                <textarea id="f-env_vars" rows="5" spellcheck="false" placeholder="# 支持直接粘贴 .env 文件全文（含 # 注释、export 前缀与引号）&#10;NODE_ENV=production&#10;API_BASE=https://api.example.com">${e(envToText(t.env_vars))}</textarea>
+                <div class="hint" id="env-vars-hint">每行一条 <code class="code-inline">KEY=value</code>（自动忽略 <code class="code-inline">#</code> 注释与 <code class="code-inline">export </code> 前缀）。除注入构建与部署脚本外，Docker Compose / 纯 Compose 部署会自动写入权限 <code class="code-inline">0600</code> 的 <code class="code-inline">.env</code> 文件且不混入构建产物包。</div>
+              </div>
+            </div>
+
+            <div id="build-stage-section">
+              <div class="section-title" id="build-stage-title">构建与打包</div>
+              <div class="form-grid cols-2" id="repo-build-fields">
+                <div class="field span-2" data-repo-only>
                   <label for="f-artifact_paths">打包路径</label>
                   <textarea id="f-artifact_paths" rows="3" placeholder="dist&#10;package.json">${e(t.artifact_paths || '')}</textarea>
-                  <div class="hint">每行一条，支持通配符（如 <code class="code-inline">dist/**</code>）。决定哪些文件进入发布包；留空则打包整个仓库</div>
+                  <div class="hint" id="artifact-paths-hint">每行一条，支持通配符（如 <code class="code-inline">dist/**</code>）。决定哪些文件进入发布目录与产物包；留空则打包整个仓库</div>
                 </div>
-                <div class="field span-2">
-                  <label for="f-prepare_script">准备脚本</label>
+                <div class="field span-2" id="prepare-script-inline-host">
+                  <label for="f-prepare_script">准备脚本（构建阶段，可选）</label>
                   <textarea id="f-prepare_script" rows="4" placeholder="# 构建命令，例如&#10;npm ci&#10;npm run build">${e(t.prepare_script || '')}</textarea>
-                  <div class="hint">在源码目录执行，用于安装依赖与构建（对应 CI 的 build 阶段）</div>
+                  <div class="hint" id="prepare-script-hint">在源码目录执行，用于安装依赖与构建（对应 CI 的 build 阶段）</div>
+                </div>
+              </div>
+              <details class="form-collapsible hidden" id="prepare-script-collapsible"${initialHasPrepare ? ' open' : ''}>
+                <summary>高级：启动前准备脚本（可选）</summary>
+                <div id="prepare-script-collapsed-host"></div>
+              </details>
+            </div>
+
+            <div id="release-section" data-release-section>
+              <div class="section-title">发布目录与保留</div>
+              <div class="form-grid cols-2">
+                <div class="field" data-release-field>
+                  <label for="f-target_dir">目标目录</label>
+                  <input type="text" id="f-target_dir" value="${a(t.target_dir || '')}" placeholder="/var/www/myapp">
+                  <div class="hint" id="target-dir-hint">发布目录与 current 软链会放在这里；留空使用数据目录</div>
+                </div>
+                <div class="field" data-release-field>
+                  <label for="f-keep_releases">保留版本数</label>
+                  <input type="number" id="f-keep_releases" min="0" max="1000" value="${a(t.keep_releases !== undefined ? t.keep_releases : 5)}">
+                  <div class="hint">超出后自动清理最旧的历史发布目录</div>
                 </div>
               </div>
             </div>
 
-            <div class="section-title">发布</div>
-            <div class="form-grid cols-2">
-              <div class="field${initialMethod === 'artifact' ? ' hidden' : ''}" data-release-field>
-                <label for="f-target_dir">目标目录</label>
-                <input type="text" id="f-target_dir" value="${a(t.target_dir || '')}" placeholder="/var/www/myapp">
-                <div class="hint">发布目录与 current 软链会放在这里；留空使用数据目录</div>
-              </div>
-              <div class="field${initialMethod === 'artifact' ? ' hidden' : ''}" data-release-field>
-                <label for="f-keep_releases">保留版本数</label>
-                <input type="number" id="f-keep_releases" min="0" max="1000" value="${a(t.keep_releases !== undefined ? t.keep_releases : 5)}">
-                <div class="hint">超出后自动清理最旧的发布</div>
-              </div>
-              <div class="field span-2" data-method-field="script release systemd">
-                <label for="f-deploy_script">部署脚本<span class="req req-deploy_script hidden">*</span></label>
-                <textarea id="f-deploy_script" rows="4" placeholder="# 发布后动作，例如&#10;systemctl restart myapp">${e(t.deploy_script || '')}</textarea>
-                <div class="hint">在发布完成后执行；使用「自定义脚本」方式时必填</div>
-              </div>
-              <div class="field" data-method-field="systemd">
-                <label for="f-service_name">systemd 服务名<span class="req req-service_name hidden">*</span></label>
-                <input type="text" id="f-service_name" value="${a(t.service_name || '')}" placeholder="myapp.service">
-              </div>
-              <div class="field" data-method-field="docker">
-                <label for="f-docker_image">镜像名称<span class="req req-docker_image hidden">*</span></label>
-                <input type="text" id="f-docker_image" value="${a(t.docker_image || '')}" placeholder="myapp:latest">
-              </div>
-              <div class="field span-2" data-method-field="docker_compose">
-                <label for="f-docker_compose_file">Compose 文件</label>
-                <input type="text" id="f-docker_compose_file" value="${a(t.docker_compose_file || '')}" placeholder="docker-compose.yml">
-              </div>
-              <div class="field span-2" data-method-field="docker">
-                <label for="f-docker_command">容器启动命令</label>
-                <textarea id="f-docker_command" rows="3" placeholder="docker rm -f myapp || true&#10;docker run -d --name myapp -p 8080:80 myapp:latest">${e(t.docker_command || '')}</textarea>
-              </div>
-              <div class="field span-2" data-method-field="rsync">
-                <label for="f-rsync_target">rsync 目标<span class="req req-rsync_target hidden">*</span></label>
-                <input type="text" id="f-rsync_target" value="${a(t.rsync_target || '')}" placeholder="user@host:/var/www/myapp/">
-              </div>
-              <div class="field" data-method-field="rsync">
-                <label for="f-rsync_options">rsync 参数</label>
-                <input type="text" id="f-rsync_options" value="${a(t.rsync_options || '-az --delete')}">
-              </div>
-              <div class="field span-2" data-method-field="compose_inline">
-                <label for="f-compose_content">Compose 内容<span class="req req-compose_content hidden">*</span></label>
-                <textarea id="f-compose_content" rows="14" spellcheck="false"
-                          placeholder="# docker-compose.yml&#10;services:&#10;  app:&#10;    image: ghcr.io/owner/app:latest&#10;    pull_policy: always&#10;    ports:&#10;      - &quot;8080:80&quot;&#10;    volumes:&#10;      - ./data:/data">${e(t.compose_content || '')}</textarea>
-                <div class="hint">直接粘贴 compose 文件正文，保存后每次部署按它启动服务，不拉取仓库。相对路径（如 <code class="code-inline">./data</code>）以固定的 <code class="code-inline">compose-inline/</code> 目录为基准，跨版本不变。镜像是 latest 时建议写 <code class="code-inline">pull_policy: always</code>，否则本地已有同名 tag 会复用旧镜像。</div>
-              </div>
-            </div>
-
-            <div data-repo-only>
+            <div id="rollback-section" data-rollback-section>
               <div class="section-title">回滚</div>
               <div class="form-grid cols-2">
                 <div class="field span-2">
-                  <label for="f-rollback_script">回滚脚本</label>
-                  <textarea id="f-rollback_script" rows="3" placeholder="# 可选，回滚时执行">${e(t.rollback_script || '')}</textarea>
+                  <label for="f-rollback_script">回滚脚本（可选）</label>
+                  <textarea id="f-rollback_script" rows="3" placeholder="# 可选，回滚切换目录后执行">${e(t.rollback_script || '')}</textarea>
                   <div class="hint" id="rollback-hint">回滚时在目标发布目录执行</div>
                 </div>
               </div>
             </div>
           </section>
 
-          <section class="form-tab-panel hidden" role="tabpanel" id="tab-panel-schedule" data-form-panel="schedule" aria-labelledby="tab-btn-schedule">
-            ${switchRow('f-schedule_enabled', (t.schedule_enabled === undefined ? true : t.schedule_enabled), '启用定时触发',
-              '关闭后不按计划自动执行，仍可手动或通过 Webhook 触发；任务总开关关闭时本开关不生效')}
+          <section class="form-tab-panel hidden" role="tabpanel" id="tab-panel-trigger" data-form-panel="trigger" aria-labelledby="tab-btn-trigger">
+            <div class="section-title">定时触发</div>
+            ${switchRow('f-schedule_enabled', initialScheduleEnabled, '启用定时触发',
+              '开启后按计划自动执行；关闭则仅通过手动运行或 Webhook 触发（任务总开关关闭时本开关不生效）')}
 
             <div id="schedule-detail-group">
-              <div class="section-title">定时调度</div>
               <div class="form-grid cols-2">
                 <div class="field">
                   <label for="f-schedule_type">调度类型</label>
                   <select id="f-schedule_type">
-                    <option value="interval"${(t.schedule_type || 'interval') === 'interval' ? ' selected' : ''}>固定间隔</option>
-                    <option value="cron"${t.schedule_type === 'cron' ? ' selected' : ''}>Cron 表达式</option>
-                    <option value="manual"${t.schedule_type === 'manual' ? ' selected' : ''}>仅手动触发</option>
+                    <option value="interval"${initialScheduleType === 'interval' ? ' selected' : ''}>固定间隔</option>
+                    <option value="cron"${initialScheduleType === 'cron' ? ' selected' : ''}>Cron 表达式</option>
                   </select>
                 </div>
                 <div class="field">
                   <label for="f-schedule_expression">表达式</label>
                   <input type="text" id="f-schedule_expression"
-                         value="${a(t.schedule_expression || scheduleDefaults.interval || '1h')}"
+                         value="${a(initialScheduleExpr)}"
                          placeholder="1h 或 0 */6 * * *">
                   <div class="hint" id="schedule-hint">间隔格式：30s / 15m / 6h / 2d</div>
                 </div>
@@ -305,23 +392,13 @@ window.AD = window.AD || {};
                   <div id="schedule-preview" class="faint" style="min-height:20px"></div>
                 </div>
               </div>
-
-              <div class="section-title">执行策略</div>
-              <div data-method-field="artifact script release systemd docker docker_compose rsync">
-              ${switchRow('f-skip_if_no_changes', (t.skip_if_no_changes === undefined ? true : t.skip_if_no_changes),
-                '代码无变化时跳过部署', '提交哈希未变化时直接标记为「已跳过」，不执行构建与发布')}
-              </div>
             </div>
-            ${isEdit ? '' : switchRow('f-run_on_create', false,
-              '创建后立即运行一次', '保存成功后马上排队执行，便于验证配置是否正确')}
-          </section>
 
-          <section class="form-tab-panel hidden" role="tabpanel" id="tab-panel-webhook" data-form-panel="webhook" aria-labelledby="tab-btn-webhook">
+            <div class="section-title">Webhook 触发（外部入站调用）</div>
             ${switchRow('f-webhook_enabled', (t.webhook_enabled === undefined ? true : t.webhook_enabled), '启用 Webhook 触发',
-              '关闭后外部 Webhook 调用会被拒绝，无法通过地址触发部署')}
+              '开启后外部系统可向下方专属地址发送 GET/POST 请求触发一次部署，无需登录')}
 
             <div id="webhook-detail-group">
-              <div class="section-title">触发地址</div>
               ${isEdit && t.webhook_url ? `
               <div class="form-grid cols-2">
                 <div class="field span-2">
@@ -332,70 +409,38 @@ window.AD = window.AD || {};
                     <button type="button" class="ghost" id="webhook-copy-curl">复制 curl</button>
                     <button type="button" class="ghost" id="webhook-reset">重新生成</button>
                   </div>
-                  <div class="hint">向该地址发送 GET 或 POST 请求即触发一次部署（外部无需登录），适合 GitHub/Gitee 的 Webhook 或 <code class="code-inline">curl</code>。重新生成后旧地址立即失效。未启用 Webhook 触发或任务暂停期间该地址不可用，调用会被拒绝并记录在操作日志中。</div>
+                  <div class="hint">适合 GitHub / Gitee Webhook 或 <code class="code-inline">curl</code> 调用；重新生成后旧地址立即失效。未启用 Webhook 或任务暂停期间调用会被拒绝并记入操作日志。</div>
                 </div>
               </div>` : `
-              <div class="hint" style="margin:0 0 12px">任务创建后自动生成 Webhook 触发地址（向它发请求即触发部署），可在编辑页复制使用。</div>`}
-
-              <div data-method-field="artifact script release systemd docker docker_compose rsync">
-                <div class="section-title">执行策略</div>
-                ${switchRow('f-webhook_skip_if_no_changes', (t.webhook_skip_if_no_changes === undefined ? true : t.webhook_skip_if_no_changes),
-                  '代码无变化时跳过部署', 'Webhook 触发时提交哈希未变化直接标记为「已跳过」，不执行构建与发布；与定时触发中的同名开关分开生效')}
-              </div>
+              <div class="hint" style="margin:0 0 12px">任务创建后自动生成专属 Webhook 触发地址，可在编辑页一键复制。</div>`}
             </div>
 
-            <div class="section-title">结果通知</div>
+            <div class="section-title">结果通知（出站）与超时</div>
             <div class="form-grid cols-2">
               <div class="field span-2">
                 <label for="f-notify_webhook">结果通知 Webhook</label>
                 <input type="text" id="f-notify_webhook" value="${a(t.notify_webhook || '')}" placeholder="https://...">
-                <div class="hint">部署结束后把结果发送到该地址，留空使用全局设置；与上面的触发地址无关</div>
-              </div>
-            </div>
-          </section>
-
-          <section class="form-tab-panel hidden" role="tabpanel" id="tab-panel-advanced" data-form-panel="advanced" aria-labelledby="tab-btn-advanced">
-            <div class="section-title">拉取与超时</div>
-            <div class="form-grid cols-2">
-              <div class="field">
-                <label for="f-git_depth">拉取深度</label>
-                <input type="number" id="f-git_depth" min="0" max="10000" value="${a(t.git_depth !== undefined ? t.git_depth : 1)}">
-                <div class="hint">1 = 浅克隆（最快）；0 = 完整历史</div>
+                <div class="hint">每次运行结束后把结果 JSON POST 到该地址（留空使用系统全局设置）；与上方入站触发地址无关</div>
               </div>
               <div class="field">
                 <label for="f-timeout_seconds">阶段超时（秒）</label>
                 <input type="number" id="f-timeout_seconds" min="10" max="86400"
                        value="${a(t.timeout_seconds !== undefined ? t.timeout_seconds : (defaults.timeout_seconds || 1800))}">
-                <div class="hint">单个执行命令/阶段的超时，不是整条流水线的总时限</div>
+                <div class="hint">单个执行命令/阶段的超时，不是整条流水线总时限</div>
               </div>
-            </div>
-
-            <div class="section-title">环境变量</div>
-            <div class="form-grid cols-2">
-              <div class="field span-2">
-                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-                  <label for="f-env_vars" style="margin:0">环境变量 / .env 内容</label>
-                  <div style="display:flex;gap:6px;align-items:center">
-                    <input type="file" id="env-file-input" accept=".env,text/plain" class="hidden">
-                    <button type="button" class="sm" id="env-import-btn">导入 .env 文件</button>
-                  </div>
-                </div>
-                <textarea id="f-env_vars" rows="7" spellcheck="false" placeholder="# 支持直接粘贴 .env 文件全文（含 # 注释、export 前缀与引号）&#10;NODE_ENV=production&#10;API_BASE=https://api.example.com">${e(envToText(t.env_vars))}</textarea>
-                <div class="hint">每行一条 <code class="code-inline">KEY=value</code>（可直接粘贴 <code class="code-inline">.env</code> 文件内容，自动忽略 <code class="code-inline">#</code> 注释与 <code class="code-inline">export </code> 前缀）。除导出到构建与部署脚本外，Docker Compose 部署时若目录缺少 <code class="code-inline">.env</code> 文件会自动按此生成（权限 0600，不打入构建产物包）。</div>
-              </div>
-            </div>
-          </section>
-
-          <section class="form-tab-panel hidden" role="tabpanel" id="tab-panel-summary" data-form-panel="summary" aria-labelledby="tab-btn-summary">
-            <div class="section-title">配置摘要</div>
-            <div id="config-summary" class="config-summary"></div>
-            <div class="hint" style="margin-top:10px">
-              摘要随输入实时更新，用于保存前确认「这个任务到底会做什么」。
-              带橙色圆点的标签页表示该页有未保存的修改。
             </div>
           </section>
         </div>
       </div>
+
+      <details class="form-summary-bar" id="config-summary-wrap">
+        <summary>
+          <span class="form-summary-label">配置摘要</span>
+          <span class="form-summary-oneliner" id="config-summary-oneliner"></span>
+          <span class="form-summary-toggle">展开 / 收起</span>
+        </summary>
+        <div id="config-summary" class="config-summary"></div>
+      </details>
     `;
 
     const backdrop = AD.Modal.open({
@@ -404,7 +449,7 @@ window.AD = window.AD || {};
       body,
       footerLeft: isEdit
         ? `<button type="button" class="danger${t.active_run ? ' is-disabled' : ''}" id="form-delete"${t.active_run ? ' aria-disabled="true" title="任务运行中，需先取消才能删除"' : ''}>删除任务</button>`
-        : '<div class="left"></div>',
+        : '<label class="footer-check" for="f-run_on_create"><input type="checkbox" id="f-run_on_create"><span>创建后立即运行一次</span></label>',
       footer: '<button type="button" data-close>关闭</button>'
         + `<button type="button" class="primary" id="form-save">${isEdit ? '保存修改' : '创建任务'}</button>`,
       beforeClose: async () => {
@@ -424,7 +469,7 @@ window.AD = window.AD || {};
     backdrop.addEventListener('input', markDirty, true);
     backdrop.addEventListener('change', markDirty, true);
 
-    const TAB_KEYS = ['basic', 'source', 'build', 'schedule', 'webhook', 'advanced', 'summary'];
+    const TAB_KEYS = ['basic', 'source', 'build', 'trigger'];
     const tabButtons = Array.from(backdrop.querySelectorAll('[data-form-tab]'));
     const tabPanels = Array.from(backdrop.querySelectorAll('[data-form-panel]'));
     const panelOf = (key) => backdrop.querySelector(`[data-form-panel="${key}"]`);
@@ -446,7 +491,8 @@ window.AD = window.AD || {};
       if (panels && !(options && options.keepScroll)) panels.scrollTop = 0;
       const node = panelOf(target);
       if (node && options && options.focus) {
-        const first = node.querySelector('input:not([type="hidden"]), select, textarea');
+        const first = Array.from(node.querySelectorAll('input, select, textarea'))
+          .find((el) => el.type !== 'hidden' && !el.disabled && !el.closest?.('.hidden'));
         if (first && typeof first.focus === 'function') first.focus();
       }
     };
@@ -477,15 +523,17 @@ window.AD = window.AD || {};
         button.classList.toggle('has-error', Boolean(tabError[key]));
       });
     };
-    backdrop.addEventListener('input', (event) => {
+    const markPanelDirty = (event) => {
       const panel = event.target && event.target.closest
         ? event.target.closest('[data-form-panel]') : null;
-      const key = panel ? panel.dataset.formPanel : activeTab;
-      if (key && key !== 'summary') {
+      const key = panel ? panel.dataset.formPanel : null;
+      if (key && TAB_KEYS.includes(key)) {
         tabDirty[key] = true;
         paintTabBadges();
       }
-    }, true);
+    };
+    backdrop.addEventListener('input', markPanelDirty, true);
+    backdrop.addEventListener('change', markPanelDirty, true);
 
     const revealField = (fieldId) => {
       const field = backdrop.querySelector('#' + fieldId);
@@ -498,9 +546,18 @@ window.AD = window.AD || {};
 
     const methodSelect = backdrop.querySelector('#f-deploy_method');
     const summaryNode = backdrop.querySelector('#config-summary');
+    const summaryOneLiner = backdrop.querySelector('#config-summary-oneliner');
     const credSelect = backdrop.querySelector('#f-credential_id');
     const typeSelect = backdrop.querySelector('#f-schedule_type');
     const exprInput = backdrop.querySelector('#f-schedule_expression');
+    const hostSelect = backdrop.querySelector('#f-host_id');
+    const skipMainInput = backdrop.querySelector('#f-skip_if_no_changes');
+    const webhookForceInput = backdrop.querySelector('#f-webhook_force_deploy');
+    const webhookForceWrap = backdrop.querySelector('#webhook-force-wrap');
+    let sourceMode = initialRepoFree ? 'compose_inline' : 'git';
+    const getEffectiveMethod = () => (sourceMode === 'compose_inline' ? 'compose_inline' : (methodSelect.value || 'script'));
+    backdrop.dataset.taskSourceMode = sourceMode;
+
     const value = (id) => {
       const node = backdrop.querySelector(id);
       return node ? node.value.trim() : '';
@@ -512,15 +569,50 @@ window.AD = window.AD || {};
       return 'none';
     };
 
-    // 定时/Webhook 开关关闭时弱化附属区块，聚焦当前生效项。
+    // 定时/Webhook 开关关闭时只弱化各自的详情配置，绝不影响独立的变更检测与结果通知。
     const syncSwitchMuting = () => {
       const schedOn = backdrop.querySelector('#f-schedule_enabled')?.checked !== false;
       backdrop.querySelector('#schedule-detail-group')?.classList.toggle('section-muted', !schedOn);
+      if (typeSelect) typeSelect.disabled = !schedOn;
+      if (exprInput) exprInput.disabled = !schedOn;
+
       const hookOn = backdrop.querySelector('#f-webhook_enabled')?.checked !== false;
       backdrop.querySelector('#webhook-detail-group')?.classList.toggle('section-muted', !hookOn);
+
+      const skipOn = skipMainInput ? skipMainInput.checked : true;
+      if (webhookForceWrap) webhookForceWrap.classList.toggle('hidden', !skipOn);
     };
-    backdrop.querySelector('#f-schedule_enabled')?.addEventListener('change', syncSwitchMuting);
-    backdrop.querySelector('#f-webhook_enabled')?.addEventListener('change', syncSwitchMuting);
+    backdrop.querySelector('#f-schedule_enabled')?.addEventListener('change', () => {
+      syncSwitchMuting();
+      refreshPreview();
+      renderSummary();
+    });
+    backdrop.querySelector('#f-webhook_enabled')?.addEventListener('change', () => {
+      syncSwitchMuting();
+      renderSummary();
+    });
+    skipMainInput?.addEventListener('change', () => {
+      syncSwitchMuting();
+      renderSummary();
+    });
+
+    // 目标主机说明文案随来源模式动态切换，避免纯 Compose 提示「需装 rsync」。
+    const updateHostHint = () => {
+      const hostDesc = backdrop.querySelector('#host-desc');
+      if (!hostDesc) return;
+      if (hostsError) {
+        hostDesc.textContent = '主机列表加载失败；已保留当前绑定，可稍后重试。';
+        return;
+      }
+      if (!hostList.length) {
+        hostDesc.textContent = '还没有配置远程主机；任务将在本机执行。可到「主机」页添加。';
+        return;
+      }
+      const repoFree = REPO_FREE_METHODS.includes(getEffectiveMethod());
+      hostDesc.textContent = repoFree
+        ? '选择远程主机后，Compose 文件与 .env 将直接通过 SSH 写入目标机的 <base_dir>/persistent/<任务名>/ 并执行 docker compose（无需 git 与 rsync）。'
+        : '选择远程主机后，代码拉取在控制机完成，源码经 rsync 同步到目标主机后执行构建与部署（目标机需装 rsync 与构建工具）。';
+    };
 
     const renderSummary = () => {
       if (!summaryNode) return;
@@ -528,9 +620,10 @@ window.AD = window.AD || {};
       const repoUrl = value('#f-repo_url');
       const branch = value('#f-repo_branch') || 'main';
       const subdir = value('#f-repo_subdir');
-      const methodNow = methodSelect.value;
-      if (REPO_FREE_METHODS.includes(methodNow)) {
-        lines.push('代码：不拉取仓库（compose 内容直填）');
+      const methodNow = getEffectiveMethod();
+      const repoFree = REPO_FREE_METHODS.includes(methodNow);
+      if (repoFree) {
+        lines.push('来源：纯 Docker Compose（不拉取 Git 仓库）');
       } else {
         lines.push('代码：' + (repoUrl || '（未填写仓库地址）') + ' @ ' + branch + (subdir ? '，子目录 ' + subdir : ''));
         const authMode = scanAuthMode();
@@ -545,12 +638,17 @@ window.AD = window.AD || {};
         } else {
           lines.push('认证：无需认证' + (isEdit && t.has_token ? '（保存后清除已存令牌）' : ''));
         }
+        const skipOn = skipMainInput ? skipMainInput.checked : true;
+        const whForce = skipOn && webhookForceInput && webhookForceInput.checked;
+        lines.push('变更检测：' + (!skipOn
+          ? '始终强制部署（不跳过无变化）'
+          : (whForce ? '定时无变化跳过，Webhook 强制部署，手动运行强制执行'
+            : '自动触发无变化跳过，手动运行强制执行')));
       }
-      const method = methodSelect.value;
       const fieldLabels = { deploy_script: '部署脚本', service_name: '服务', docker_image: '镜像',
         docker_command: '启动命令', docker_compose_file: 'Compose 文件',
         compose_content: 'Compose 内容', rsync_target: '目标', rsync_options: '参数' };
-      const bits = (METHOD_FIELD_IDS[method] || []).map((id) => {
+      const bits = (METHOD_FIELD_IDS[methodNow] || []).map((id) => {
         const current = value('#f-' + id);
         if (id === 'compose_content') {
           const count = current ? current.split('\n').length : 0;
@@ -558,55 +656,167 @@ window.AD = window.AD || {};
         }
         return current ? fieldLabels[id] + ' ' + current : '';
       }).filter(Boolean);
-      lines.push('部署：' + methodLabel(method) + (bits.length ? ' — ' + bits.join('；') : ''));
-      const scheduleType = typeSelect.value;
-      const expression = value('#f-schedule_expression');
+      lines.push('部署：' + methodLabel(methodNow) + (bits.length ? ' — ' + bits.join('；') : ''));
+
       const taskEnabledNode = backdrop.querySelector('#f-enabled');
       const taskEnabled = !(taskEnabledNode && !taskEnabledNode.checked);
       lines.push('任务：' + (taskEnabled ? '已启用' : '已暂停，定时与 Webhook 均不触发'));
 
       const scheduleEnabledNode = backdrop.querySelector('#f-schedule_enabled');
       const scheduleEnabled = !(scheduleEnabledNode && !scheduleEnabledNode.checked);
+      const scheduleType = typeSelect.value;
+      const expression = value('#f-schedule_expression');
+      const schedBrief = !scheduleEnabled
+        ? '定时已停用'
+        : (scheduleType === 'interval' ? '固定间隔 ' + (expression || '未填') : 'Cron ' + (expression || '未填'));
       if (!scheduleEnabled) lines.push('定时：已停用，不按计划自动执行');
-      else if (scheduleType === 'manual') lines.push('定时：仅手动触发');
       else if (scheduleType === 'interval') lines.push('定时：固定间隔 ' + (expression || '（未填写）'));
       else lines.push('定时：Cron ' + (expression || '（未填写）') + '（按 UTC 计算）');
 
       const webhookNode = backdrop.querySelector('#f-webhook_enabled');
-      if (webhookNode && !webhookNode.checked) lines.push('Webhook：已停用');
-      else lines.push('Webhook：已启用');
-      const advancedBits = [];
-      const depthRaw = value('#f-git_depth');
-      if (depthRaw !== '' && Number(depthRaw) !== 1) {
-        advancedBits.push(Number(depthRaw) === 0 ? '完整历史' : '拉取深度 ' + depthRaw);
+      const webhookOn = !(webhookNode && !webhookNode.checked);
+      lines.push('Webhook：' + (webhookOn ? '已启用' : '已停用'));
+
+      const extraBits = [];
+      if (!repoFree) {
+        const depthRaw = value('#f-git_depth');
+        if (depthRaw !== '' && Number(depthRaw) !== 1) {
+          extraBits.push(Number(depthRaw) === 0 ? '完整历史' : '拉取深度 ' + depthRaw);
+        }
       }
       const timeoutRaw = value('#f-timeout_seconds');
       const defaultTimeout = Number(defaults.timeout_seconds || 1800);
       if (timeoutRaw !== '' && Number(timeoutRaw) !== defaultTimeout) {
-        advancedBits.push('阶段超时 ' + timeoutRaw + 's');
+        extraBits.push('阶段超时 ' + timeoutRaw + 's');
       }
-      if (value('#f-env_vars')) advancedBits.push('自定义环境变量');
-      if (advancedBits.length) lines.push('高级：' + advancedBits.join('；'));
+      if (value('#f-env_vars')) extraBits.push('已配置环境变量');
+      if (value('#f-notify_webhook')) extraBits.push('自定义结果通知');
+      if (extraBits.length) lines.push('其他：' + extraBits.join('；'));
+
       summaryNode.innerHTML = lines.map((line) => '<div>' + e(line) + '</div>').join('');
+      if (summaryOneLiner) {
+        let hostText = '本机';
+        if (hostSelect && hostSelect.value) {
+          const opt = Array.from(hostSelect.querySelectorAll('option')).find((o) => String(o.value) === String(hostSelect.value));
+          if (opt) hostText = opt.textContent;
+        }
+        const modeBrief = repoFree ? '纯 Compose' : `${methodLabel(methodNow)} @ ${branch}`;
+        summaryOneLiner.textContent = `${modeBrief} · ${hostText} · ${schedBrief} · Webhook ${webhookOn ? '开' : '关'}`;
+      }
       paintTabBadges();
     };
-    const refreshSummary = AD.debounce(renderSummary, 200);
+    const refreshSummary = AD.debounce(renderSummary, 160);
     backdrop.addEventListener('input', refreshSummary, true);
     backdrop.addEventListener('change', refreshSummary, true);
 
+    const prepareInlineHost = backdrop.querySelector('#prepare-script-inline-host');
+    const prepareCollapsedHost = backdrop.querySelector('#prepare-script-collapsed-host');
+    const prepareCollapsible = backdrop.querySelector('#prepare-script-collapsible');
+    const prepareTextarea = backdrop.querySelector('#f-prepare_script');
+    const prepareLabel = backdrop.querySelector('label[for="f-prepare_script"]');
+    const prepareHint = backdrop.querySelector('#prepare-script-hint');
+
+    const relocatePrepareScript = (repoFree) => {
+      if (!prepareInlineHost || !prepareCollapsedHost || !prepareCollapsible) return;
+      if (repoFree) {
+        if (prepareLabel) prepareLabel.textContent = '启动前准备脚本（可选）';
+        if (prepareHint) prepareHint.textContent = '在持久化目录中、执行 docker compose 前运行（例如初始化配置目录），一般留空即可';
+        if (prepareInlineHost.parentNode !== prepareCollapsedHost && prepareInlineHost.parent !== prepareCollapsedHost) {
+          prepareInlineHost.remove();
+          prepareCollapsedHost.append(prepareInlineHost);
+        }
+        prepareCollapsible.classList.remove('hidden');
+      } else {
+        const buildFields = backdrop.querySelector('#repo-build-fields');
+        if (prepareLabel) prepareLabel.textContent = '准备脚本（构建阶段，可选）';
+        if (prepareHint) prepareHint.textContent = '在源码目录执行，用于安装依赖与构建（对应 CI 的 build 阶段）';
+        if (buildFields && prepareInlineHost.parentNode !== buildFields && prepareInlineHost.parent !== buildFields) {
+          prepareInlineHost.remove();
+          buildFields.append(prepareInlineHost);
+        }
+        prepareCollapsible.classList.add('hidden');
+      }
+    };
+
     const applyMethodUI = () => {
-      const method = methodSelect.value;
+      const method = getEffectiveMethod();
       const repoFree = REPO_FREE_METHODS.includes(method);
-      backdrop.querySelectorAll('[data-method-field]').forEach((field) => {
-        field.classList.toggle('hidden', !field.dataset.methodField.split(' ').includes(method));
+      backdrop.dataset.taskSourceMode = repoFree ? 'compose_inline' : 'git';
+
+      // 同步顶层来源模式卡片选中态与部署方式下拉可见性。
+      backdrop.querySelectorAll('[data-source-mode]').forEach((btn) => {
+        const isCurrent = repoFree ? btn.dataset.sourceMode === 'compose_inline' : btn.dataset.sourceMode === 'git';
+        btn.classList.toggle('active', isCurrent);
+        btn.setAttribute('aria-pressed', String(isCurrent));
       });
-      // 无仓库方式（compose_inline）隐藏不生效的构建/发布目录/回滚区块，直接露出 Compose 正文。
+      backdrop.querySelector('#method-select-wrap')?.classList.toggle('hidden', repoFree);
+      backdrop.querySelector('#compose-inline-banner')?.classList.toggle('hidden', !repoFree);
+
+      // 方式专属字段显隐。
+      let hasMethodCoreFields = false;
+      backdrop.querySelectorAll('[data-method-field]').forEach((field) => {
+        const show = field.dataset.methodField.split(' ').includes(method);
+        field.classList.toggle('hidden', !show);
+        if (show) hasMethodCoreFields = true;
+      });
+      backdrop.querySelector('#method-core-section')?.classList.toggle('hidden', !hasMethodCoreFields);
+      const coreTitle = backdrop.querySelector('#method-core-title');
+      if (coreTitle) {
+        coreTitle.textContent = repoFree ? 'Compose 编排文件' : `${methodLabel(method)} 配置`;
+      }
+
+      // 仅仓库方式才展示的区块（打包路径等）。
       backdrop.querySelectorAll('[data-repo-only]').forEach((section) => {
         section.classList.toggle('hidden', repoFree);
       });
+      const buildTitle = backdrop.querySelector('#build-stage-title');
+      if (buildTitle) buildTitle.classList.toggle('hidden', repoFree);
+      relocatePrepareScript(repoFree);
+
+      // 发布目录与保留版本数：artifact 与 compose_inline 无此概念。
+      const hideRelease = method === 'artifact' || repoFree;
+      backdrop.querySelector('#release-section')?.classList.toggle('hidden', hideRelease);
       backdrop.querySelectorAll('[data-release-field]').forEach((field) => {
-        field.classList.toggle('hidden', method === 'artifact' || repoFree);
+        field.classList.toggle('hidden', hideRelease);
       });
+      const targetDirHint = backdrop.querySelector('#target-dir-hint');
+      if (targetDirHint) {
+        if (method === 'docker' || method === 'docker_compose') {
+          targetDirHint.textContent = '暂存源码的发布目录根路径（留空使用数据目录）；该方式不切换 current 软链';
+        } else if (method === 'rsync') {
+          targetDirHint.textContent = '可选：配置后会在本机保留发布目录并更新 current 软链；留空使用数据目录';
+        } else if (method === 'script') {
+          targetDirHint.textContent = '仅在配置了打包路径时用于存放发布目录；留空使用数据目录';
+        } else {
+          targetDirHint.textContent = '发布目录与 current 软链会放在这里；留空使用数据目录';
+        }
+      }
+
+      // 回滚脚本：仅对支持本地版本目录回滚的方式显示（存量任务若已有内容则保留可见）。
+      const currentRollbackVal = value('#f-rollback_script');
+      const showRollback = !repoFree && (ROLLBACK_METHODS.includes(method) || (initialHasLegacyRollback && Boolean(currentRollbackVal)));
+      backdrop.querySelector('#rollback-section')?.classList.toggle('hidden', !showRollback);
+
+      // 动态更新脚本与打包路径提示文案。
+      const deployScriptHint = backdrop.querySelector('#deploy-script-hint');
+      if (deployScriptHint) {
+        deployScriptHint.textContent = method === 'script'
+          ? '必填：在源码目录执行，完全控制本次发布过程'
+          : '可选：在切换 current 软链后执行（例如清理缓存或平滑重载）';
+      }
+      const artifactHint = backdrop.querySelector('#artifact-paths-hint');
+      if (artifactHint) {
+        artifactHint.innerHTML = method === 'artifact'
+          ? '<strong>核心字段</strong>：每行一条，支持通配符（如 <code class="code-inline">dist/**</code>），决定最终 <code class="code-inline">.tar.gz</code> 产物包含哪些文件；留空则打包整个仓库'
+          : '每行一条，支持通配符（如 <code class="code-inline">dist/**</code>）。决定哪些文件进入发布目录与产物包；留空则打包整个仓库';
+      }
+      const envHint = backdrop.querySelector('#env-vars-hint');
+      if (envHint) {
+        envHint.innerHTML = (method === 'compose_inline' || method === 'docker_compose')
+          ? '每行一条 <code class="code-inline">KEY=value</code>（支持直接粘贴 <code class="code-inline">.env</code>，自动忽略 <code class="code-inline">#</code> 注释与 <code class="code-inline">export </code>）。部署时将自动以 <code class="code-inline">0600</code> 权限生成 <code class="code-inline">.env</code> 文件供 Compose 读取。'
+          : '每行一条 <code class="code-inline">KEY=value</code>（支持直接粘贴 <code class="code-inline">.env</code>，自动忽略 <code class="code-inline">#</code> 注释与 <code class="code-inline">export </code>）。部署时自动注入到准备脚本与部署脚本进程环境中。';
+      }
+
       const required = METHOD_REQUIRED[method] || [];
       METHOD_FIELD_ALL.forEach((id) => {
         const mark = backdrop.querySelector('.req-' + id);
@@ -614,11 +824,11 @@ window.AD = window.AD || {};
       });
       const desc = backdrop.querySelector('#method-desc');
       if (desc) desc.textContent = METHOD_DESCRIPTIONS[method] || '';
+
+      // 代码源标签页与面板显隐（绝不在非 source 页误取消隐藏 sourcePanel）。
       const sourceTab = backdrop.querySelector('[data-form-tab="source"]');
       if (sourceTab) sourceTab.classList.toggle('hidden', repoFree);
       const sourcePanel = backdrop.querySelector('[data-form-panel="source"]');
-      // 关键修复：切到需要仓库的方式时，只恢复「代码源」标签按钮；
-      // 绝不直接取消隐藏 sourcePanel，否则在「基础」页切部署方式时两个面板会叠在一起！
       if (sourcePanel) {
         if (repoFree) sourcePanel.classList.add('hidden');
         else sourcePanel.classList.toggle('hidden', activeTab !== 'source');
@@ -626,17 +836,31 @@ window.AD = window.AD || {};
       if (repoFree && activeTab === 'source') {
         activateTab('basic');
       }
+
       const rollbackHint = backdrop.querySelector('#rollback-hint');
       if (rollbackHint) {
         rollbackHint.textContent = method === 'systemd'
-          ? '回滚时在目标发布目录执行，随后重启服务 ' + (value('#f-service_name') || '(尚未填写服务名)')
-          : (method === 'compose_inline'
-            ? '该方式没有历史版本可回滚：请把 compose 内容改回旧内容后重新部署'
-            : '回滚时在目标发布目录执行；该方式回滚只切换本地软链，不会重建容器或同步远端');
+          ? '回滚切换软链后在目标发布目录执行，随后重启服务 ' + (value('#f-service_name') || '(尚未填写服务名)')
+          : '回滚切换 current 软链后在目标发布目录执行';
       }
+      updateHostHint();
       renderSummary();
     };
-    methodSelect.addEventListener('change', applyMethodUI);
+
+    methodSelect.addEventListener('change', () => {
+      sourceMode = 'git';
+      applyMethodUI();
+    });
+    backdrop.querySelectorAll('[data-source-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const targetMode = btn.dataset.sourceMode === 'compose_inline' ? 'compose_inline' : 'git';
+        if (sourceMode === targetMode) return;
+        sourceMode = targetMode;
+        tabDirty.basic = true;
+        formDirty = true;
+        applyMethodUI();
+      });
+    });
 
     const protocolHintBox = backdrop.querySelector('#auth-protocol-hint');
     const repoUrlInput = backdrop.querySelector('#f-repo_url');
@@ -747,7 +971,7 @@ window.AD = window.AD || {};
           if (content) {
             const existingText = envTextarea.value.trim();
             envTextarea.value = existingText ? (existingText + '\n' + content) : content;
-            tabDirty.advanced = true;
+            tabDirty.build = true;
             formDirty = true;
             renderSummary();
             AD.toastSuccess(`已导入 ${file.name}`);
@@ -834,15 +1058,7 @@ window.AD = window.AD || {};
     const hint = backdrop.querySelector('#schedule-hint');
     const preview = backdrop.querySelector('#schedule-preview');
 
-    const applyScheduleVisibility = () => {
-      const manual = typeSelect.value === 'manual';
-      exprInput.disabled = manual;
-      exprInput.classList.toggle('muted', manual);
-      if (manual) {
-        hint.textContent = '仅手动点击「运行」时执行，表达式不生效';
-        preview.textContent = '';
-        return;
-      }
+    const applyScheduleHint = () => {
       hint.textContent = typeSelect.value === 'interval'
         ? '间隔格式：30s / 15m / 6h / 2d（最小 30 秒）'
         : 'Cron 格式：分 时 日 月 周，例如 0 */6 * * *（按 UTC 时间计算）';
@@ -853,8 +1069,12 @@ window.AD = window.AD || {};
     let currentType = typeSelect.value;
 
     const refreshPreview = AD.debounce(async () => {
+      const schedOn = backdrop.querySelector('#f-schedule_enabled')?.checked !== false;
+      if (!schedOn) {
+        preview.textContent = '定时触发已停用；开启后将按上方表达式自动排期';
+        return;
+      }
       const type = typeSelect.value;
-      if (type === 'manual') return;
       try {
         const result = await AD.api.post('/api/settings/schedule/preview', {
           schedule_type: type, schedule_expression: exprInput.value, count: 5,
@@ -877,7 +1097,7 @@ window.AD = window.AD || {};
         if (next === 'cron' && exprInput.value.trim().split(/\s+/).length !== 5) exprInput.value = lastCron;
         currentType = next;
       }
-      applyScheduleVisibility();
+      applyScheduleHint();
       refreshPreview();
       renderSummary();
     });
@@ -888,11 +1108,14 @@ window.AD = window.AD || {};
     });
     applyMethodUI();
     applyAuthMode();
-    applyScheduleVisibility();
+    applyScheduleHint();
     syncSwitchMuting();
     refreshPreview();
     renderSummary();
-    activateTab(openOpts.tab && TAB_KEYS.includes(openOpts.tab) ? openOpts.tab : 'basic');
+    const initialTab = openOpts.tab && TAB_KEYS.includes(openOpts.tab)
+      ? (REPO_FREE_METHODS.includes(getEffectiveMethod()) && openOpts.tab === 'source' ? 'basic' : openOpts.tab)
+      : 'basic';
+    activateTab(initialTab);
     paintTabBadges();
 
     backdrop.querySelector('#form-save').addEventListener('click', async (event) => {
@@ -1016,38 +1239,45 @@ window.AD = window.AD || {};
       const node = backdrop.querySelector(id);
       return node ? node.checked : false;
     };
+    const deployMethod = backdrop.dataset.taskSourceMode === 'compose_inline'
+      ? 'compose_inline'
+      : value('#f-deploy_method');
+    const repoFree = REPO_FREE_METHODS.includes(deployMethod);
+    const skipMain = checked('#f-skip_if_no_changes');
+    const webhookForce = checked('#f-webhook_force_deploy');
+
     const payload = {
       name: backdrop.querySelector('#f-name').value,
       description: value('#f-description'),
-      repo_url: value('#f-repo_url'),
-      repo_branch: value('#f-repo_branch'),
-      repo_subdir: value('#f-repo_subdir'),
-      git_depth: Number(value('#f-git_depth') || 1),
-      schedule_type: value('#f-schedule_type'),
-      schedule_expression: value('#f-schedule_expression'),
+      repo_url: repoFree ? '' : value('#f-repo_url'),
+      repo_branch: repoFree ? '' : value('#f-repo_branch'),
+      repo_subdir: repoFree ? '' : value('#f-repo_subdir'),
+      git_depth: repoFree ? 1 : Number(value('#f-git_depth') || 1),
+      schedule_type: value('#f-schedule_type') || 'interval',
+      schedule_expression: value('#f-schedule_expression') || '1h',
       enabled: checked('#f-enabled'),
       schedule_enabled: checked('#f-schedule_enabled'),
       webhook_enabled: checked('#f-webhook_enabled'),
-      deploy_method: value('#f-deploy_method'),
+      deploy_method: deployMethod,
       host_id: value('#f-host_id') ? Number(value('#f-host_id')) : null,
-      artifact_paths: value('#f-artifact_paths'),
-      target_dir: value('#f-target_dir'),
-      keep_releases: Number(value('#f-keep_releases') || 0),
+      artifact_paths: repoFree ? '' : value('#f-artifact_paths'),
+      target_dir: (repoFree || deployMethod === 'artifact') ? '' : value('#f-target_dir'),
+      keep_releases: (repoFree || deployMethod === 'artifact') ? 0 : Number(value('#f-keep_releases') || 0),
       prepare_script: backdrop.querySelector('#f-prepare_script').value,
       deploy_script: backdrop.querySelector('#f-deploy_script').value,
-      rollback_script: backdrop.querySelector('#f-rollback_script').value,
+      rollback_script: (repoFree || deployMethod === 'artifact') ? '' : backdrop.querySelector('#f-rollback_script').value,
       service_name: value('#f-service_name'),
       docker_image: value('#f-docker_image'),
       docker_command: backdrop.querySelector('#f-docker_command').value,
       docker_compose_file: value('#f-docker_compose_file'),
-      compose_content: value('#f-compose_content'),
+      compose_content: backdrop.querySelector('#f-compose_content').value,
       rsync_target: value('#f-rsync_target'),
       rsync_options: value('#f-rsync_options'),
       env_vars: backdrop.querySelector('#f-env_vars').value,
       timeout_seconds: Number(value('#f-timeout_seconds') || 1800),
       notify_webhook: value('#f-notify_webhook'),
-      skip_if_no_changes: checked('#f-skip_if_no_changes'),
-      webhook_skip_if_no_changes: checked('#f-webhook_skip_if_no_changes'),
+      skip_if_no_changes: repoFree ? false : skipMain,
+      webhook_skip_if_no_changes: repoFree ? false : (skipMain ? !webhookForce : false),
     };
 
     const relevant = new Set(METHOD_FIELD_IDS[payload.deploy_method] || []);
@@ -1055,21 +1285,26 @@ window.AD = window.AD || {};
       if (!relevant.has(id)) payload[id] = '';
     }
 
-    let authMode = 'none';
-    for (const radio of backdrop.querySelectorAll('input[name="f-auth_mode"]')) {
-      if (radio.checked) { authMode = radio.value; break; }
-    }
-    if (authMode === 'credential') {
-      const credentialNode = backdrop.querySelector('#f-credential_id');
-      payload.credential_id = credentialNode && credentialNode.value ? Number(credentialNode.value) : null;
-    } else {
+    if (repoFree) {
       payload.credential_id = null;
+      if (options.isEdit && options.hasToken) payload.clear_token = true;
+    } else {
+      let authMode = 'none';
+      for (const radio of backdrop.querySelectorAll('input[name="f-auth_mode"]')) {
+        if (radio.checked) { authMode = radio.value; break; }
+      }
+      if (authMode === 'credential') {
+        const credentialNode = backdrop.querySelector('#f-credential_id');
+        payload.credential_id = credentialNode && credentialNode.value ? Number(credentialNode.value) : null;
+      } else {
+        payload.credential_id = null;
+      }
+      const tokenNode = backdrop.querySelector('#f-git_token');
+      if (authMode === 'token' && tokenNode && tokenNode.value) payload.git_token = tokenNode.value;
+      const clearNode = backdrop.querySelector('#f-clear_token');
+      if (authMode === 'token' && clearNode && clearNode.checked) payload.clear_token = true;
+      if (authMode === 'none' && options.isEdit && options.hasToken) payload.clear_token = true;
     }
-    const tokenNode = backdrop.querySelector('#f-git_token');
-    if (authMode === 'token' && tokenNode && tokenNode.value) payload.git_token = tokenNode.value;
-    const clearNode = backdrop.querySelector('#f-clear_token');
-    if (authMode === 'token' && clearNode && clearNode.checked) payload.clear_token = true;
-    if (authMode === 'none' && options.isEdit && options.hasToken) payload.clear_token = true;
 
     const runOnCreate = backdrop.querySelector('#f-run_on_create');
     if (runOnCreate && !options.isEdit) payload.run_on_create = runOnCreate.checked;
